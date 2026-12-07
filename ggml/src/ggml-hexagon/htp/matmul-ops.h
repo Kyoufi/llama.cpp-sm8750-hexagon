@@ -889,6 +889,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     // Group B: Compute-only buffers (starts at off_group_a)
     size_t off_group_b = off_group_a;
     VTCM_LAYOUT_ALLOC(off_group_b, off_src0, src0_sz);
+    if (is_matmul_id && act_nrows == 1 && dst_sz < (size_t) n_hvx * (size_t) n_prefetch * 128u) { dst_sz = (size_t) n_hvx * (size_t) n_prefetch * 128u; }
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst, dst_sz, dst_sz > 0);
     const size_t group_b_size = off_group_b - off_group_a;
 

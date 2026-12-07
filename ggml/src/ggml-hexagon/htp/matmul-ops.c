@@ -1046,7 +1046,7 @@ static int hmx_mm_op_matmul_id_nx(struct htp_ops_context * octx, const struct ht
         }
         if (m_start >= m_end || m_start >= cne1) continue;
 
-        if (is_w8a8) {
+        if ((is_w8a8 || (n_weights > 1 && kparams->scale_mask == 0)) && octx->src[0] && octx->dsts[0]) {
             const struct htp_tensor * restrict dst0 = octx->dsts[0];
             bool       same_shape = true;
             dma_addr_t dst_addrs[HTP_OP_MAX_OUTPUTS];
@@ -1114,7 +1114,7 @@ static int hmx_mm_op_matmul_id_nx(struct htp_ops_context * octx, const struct ht
                     .scale_bytes_arr  = kparams->scale_mask ? scale_bytesa : NULL,
                     .scale_per_ch_arr = kparams->scale_mask ? scale_per_ch : NULL,
                 };
-                int ret = hmx_w8a8_mm_id_2d(octx, kparams, &id_p);
+                int ret = is_w8a8 ? hmx_w8a8_mm_id_2d(octx, kparams, &id_p) : hmx_f16_mm_id_2d(octx, kparams, &id_p);
                 if (ret != 0) {
                     FARF(ERROR, "HMX matmul ID NX failed for expert %u, error %d\n", cur_a, ret);
                     return HTP_STATUS_NO_SUPPORT;

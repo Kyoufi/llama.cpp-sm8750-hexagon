@@ -4475,34 +4475,16 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
-                            const auto pos = slot.prompt.n_tokens();
-                            const auto & checkpoints = slot.prompt.checkpoints;
-
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
-                            }
-                        }
-
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                        // Avoid forcing tiny/half-empty prompt batches on NPU/HTP (where each extra batch
+                        // costs a full weight pass + 60 MiB DeltaNet state copy). Only keep a single 4-token
+                        // tail checkpoint when checkpoints are enabled and LLAMA_SERVER_NO_TAIL_SPLIT is not set.
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
-
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
+                            static const bool no_tail_split = getenv("LLAMA_SERVER_NO_TAIL_SPLIT") && atoi(getenv("LLAMA_SERVER_NO_TAIL_SPLIT")) != 0;
+                            if (!no_tail_split) {
+                                const int n_last = std::min(n_batch, 4);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
                                     break;
                                 }
-                            }
-                            if (should_break) {
-                                break;
                             }
                         }
                     }

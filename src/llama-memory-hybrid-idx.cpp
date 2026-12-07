@@ -609,6 +609,57 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled_strided(
+        int64_t n_pool, int64_t c0, int64_t stride) const {
+    return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, n_pool,
+                        pooled->nb[1], pooled->nb[1] * (size_t) stride,
+                        (size_t) c0 * pooled->nb[1]);
+}
+
+bool llama_memory_hybrid_idx_context::kpool_is_strided(
+        int64_t n_pool, int64_t & c0_out, int64_t & stride_out) const {
+    if (!mem || !mem->get_mem_idx() || !kpool_st || n_pool <= 0) {
+        return false;
+    }
+    const auto & lay      = mem->kpool_layout_get();
+    const uint32_t kpool  = mem->get_kpool();
+    const auto *   idx    = mem->get_mem_idx();
+    const uint32_t kv_sz  = idx->get_size();
+    const int64_t n_cells = (int64_t) kv_sz * (int64_t) idx->get_n_stream();
+    if (kpool == 0 || lay.n_pool_real == 0 || lay.n_pool_real > (uint32_t) n_pool) {
+        return false;
+    }
+    bool    have_c0 = false;
+    int64_t c0      = 0;
+    int64_t ip      = 0;
+    int     n_seqs  = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        const auto & sq = lay.seqs[s];
+        if (sq.pools.empty()) continue;
+        if (++n_seqs > 1) return false;
+        const int64_t stream_off = (int64_t) sq.strm * (int64_t) kv_sz;
+        for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip) {
+            const uint32_t j   = sq.pools[pi];
+            const int64_t  rep = stream_off + (int64_t) sq.cells[j + kpool - 1].second;
+            if (!have_c0) {
+                c0      = rep;
+                have_c0 = true;
+            } else if (rep != c0 + ip * (int64_t) kpool) {
+                return false;
+            }
+        }
+    }
+    if (!have_c0 || ip == 0) {
+        return false;
+    }
+    if (c0 < 0 || c0 + (n_pool - 1) * (int64_t) kpool >= n_cells) {
+        return false;
+    }
+    c0_out     = c0;
+    stride_out = (int64_t) kpool;
+    return true;
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);

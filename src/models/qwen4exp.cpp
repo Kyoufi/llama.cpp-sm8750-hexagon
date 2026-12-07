@@ -670,16 +670,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
-            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
-            nullptr, nullptr, il);
-    cur = head_mix.cur;
-    cb(cur, "result_norm", -1);
-    res->t_embd = cur;
+    if (n_outputs > 0) {
+        hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
+                layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
+                nullptr, nullptr, il);
+        cur = head_mix.cur;
+        cb(cur, "result_norm", -1);
+        res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
@@ -870,8 +872,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    int64_t p_c0 = 0, p_stride = 0;
+    ggml_tensor * pooled = nullptr;
+    if (mctx_hyb->kpool_is_strided(n_pool, p_c0, p_stride)) {
+        pooled = kpool_cache.view_pooled_strided(n_pool, p_c0, p_stride);
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    }
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
@@ -1502,13 +1510,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    ggml_tensor * padded_t = ggml_cont(ctx0, ggml_permute(ctx0, padded, 1, 0, 2, 3));
+    ggml_tensor * w_2d     = ggml_reshape_2d(ctx0, w, kern, hc_dim);
+    ggml_tensor * w_f32    = w_2d->type == GGML_TYPE_F32 ? w_2d : ggml_cast(ctx0, w_2d, GGML_TYPE_F32);
+    ggml_tensor * w_t      = ggml_cont(ctx0, ggml_permute(ctx0, w_f32, 1, 0, 2, 3));
+    ggml_tensor * conv_out = nullptr;
+    for (int64_t k = 0; k < kern; ++k) {
+        ggml_tensor * x_k = ggml_view_3d(ctx0, padded_t, hc_dim, n_seq_tokens, n_seqs,
+                padded_t->nb[1], padded_t->nb[2], (size_t) (k * dil) * padded_t->nb[1]);
+        if (n_seqs > 1) x_k = ggml_cont(ctx0, x_k);
+        ggml_tensor * w_k  = ggml_view_1d(ctx0, w_t, hc_dim, (size_t) k * w_t->nb[1]);
+        ggml_tensor * term = ggml_mul(ctx0, x_k, w_k);
+        conv_out = (conv_out == nullptr) ? term : ggml_add(ctx0, conv_out, term);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);

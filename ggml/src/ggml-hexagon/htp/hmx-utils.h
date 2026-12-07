@@ -314,7 +314,7 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
         __fp16 *     tb1     = tb0 + tile_stride_elms;
         const size_t tb_step = 2 * tile_stride_elms;
 
-        if (pv_in1) {
+        if (next_row_valid) {
             for (uint32_t c = 0; c < head_dim; c += 64) {
                 HVX_Vector     v0             = *pv_in0++;
                 HVX_Vector     v1             = *pv_in1++;

@@ -61,6 +61,14 @@ add_library(${HTP_LIB} SHARED
     lightning-indexer-ops.c
 )
 
+# HEXAGON_Tools 21.0.04 miscompiles matmul-hmx-w8a8.c and gated-delta-net-ops.c at -O3;
+# force -O2 on these two translation units while keeping -O3 available for all other HTP kernels.
+set_source_files_properties(
+    matmul-hmx-w8a8.c
+    gated-delta-net-ops.c
+    PROPERTIES COMPILE_OPTIONS "-O2"
+)
+
 target_compile_definitions(${HTP_LIB} PRIVATE
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,HTP_DEBUG=1,NDEBUG=1>
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,FARF_HIGH=1,>)

@@ -354,7 +354,7 @@ static bool htp_kparams_solve_flash_attn(
         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
         return false;
     }
-    if (mask && mask->type != GGML_TYPE_F16) {
+    if (mask && mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_I32) {
         return false;
     }
     if (sinks && sinks->type != GGML_TYPE_F32) {
@@ -414,6 +414,22 @@ static bool htp_kparams_solve_flash_attn(
     kparams->broadcast_rk3 = init_fastdiv_values(q->ne[3] / k->ne[3]);
     kparams->broadcast_rv2 = init_fastdiv_values(q->ne[2] / v->ne[2]);
     kparams->broadcast_rv3 = init_fastdiv_values(q->ne[3] / v->ne[3]);
+
+    if (mask != nullptr && mask->type == GGML_TYPE_I32 &&
+        opt_fa_select >= 2 && htp_session_n_hmx(sess) > 0 && !sinks &&
+        (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) &&
+        k->type == v->type && DK == 256 && DV == 256 && G == 8 && q->ne[2] == 16 && k->ne[2] == 2) {
+        // Unified TileWeave O(1) Sparse QSA on Hexagon V79 HMX (both prefill & decode, up to 1M+ context!)
+        kparams->kernel_type = HTP_FA_KERNEL_HMX_F16;
+        static const char * tw_br_env = getenv("GGML_HEXAGON_TW_BR");
+        const uint32_t tw_br = (tw_br_env && atoi(tw_br_env) > 0) ? (uint32_t) atoi(tw_br_env) : 64u;
+        kparams->Br          = (neq1 == 1) ? 1 : tw_br;
+        kparams->Bc          = 512;
+        kparams->n_hvx       = n_hvx;
+        kparams->n_kv_blocks = 1;
+        kparams->vtcm_size   = (uint32_t) vtcm_size;
+        return true;
+    }
 
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
         const uint32_t DK_pad = hex_round_up(DK, 64);
@@ -4404,6 +4420,19 @@ static bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * extra  = op->src[4];
     const struct ggml_tensor * dst    = op;
 
+    if (mask->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32 && top_k && blocks) {
+        const uint32_t total_rows = (uint32_t) ggml_nrows(dst);
+        const uint32_t n_hvx = std::min<uint32_t>(htp_session_n_hvx(sess), std::max<uint32_t>(1u, total_rows));
+        kparams->n_kv              = (uint32_t) dst->ne[0];
+        kparams->n_top             = (uint32_t) top_k->ne[0];
+        kparams->n_pick            = (uint32_t) blocks->ne[1];
+        kparams->n_blk             = (uint32_t) blocks->ne[0];
+        kparams->n_extra           = extra ? (uint32_t) extra->ne[0] : 0u;
+        kparams->n_hvx             = (uint16_t) n_hvx;
+        kparams->u.rows.total_rows = total_rows;
+        kparams->vtcm_size         = (uint32_t) htp_session_vtcm_size(sess);
+        return true;
+    }
     if ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) || dst->type != mask->type) {
         return false;
     }

@@ -437,6 +437,23 @@ static bool htp_kparams_solve_flash_attn(
 
         if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
             (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
+            if (neq1 >= 64 && nek1 >= 8192 && (nek1 + 511) / 512 <= FA_MAX_KV_BLOCKS) {
+                const uint32_t cand_br[] = { 256, 192, 128, 96, 64 };
+                for (uint32_t cbr : cand_br) {
+                    if (neq1 < cbr || (cbr * G + 31) / 32 > 24) continue;
+                    struct hmx_fa_layout_params try_lp = lp;
+                    try_lp.Br       = cbr;
+                    try_lp.Bc       = 512;
+                    try_lp.pipeline = (!has_mask || mask_broadcast);
+                    struct hmx_fa_vtcm_layout try_L;
+                    hmx_fa_vtcm_layout_build(&try_L, &try_lp);
+                    if (try_L.pipeline && try_L.total_bytes <= vtcm_size) {
+                        lp.Br = try_lp.Br;
+                        lp.Bc = try_lp.Bc;
+                        break;
+                    }
+                }
+            }
             const uint32_t n_kv_blocks = (nek1 + lp.Bc - 1) / lp.Bc;
             kparams->kernel_type = lp.kernel_type;
             if (logit_softcap == 0.0f) {

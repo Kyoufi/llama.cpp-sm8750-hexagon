@@ -36,13 +36,57 @@ const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
 };
 
 #include "iq2xxs-tables.h"
+#include "iq-extra-tables.h"
 
 const uint8_t * iq2xxs_vtcm_lut;
 
 _Static_assert((HTP_IQ2XXS_GRID_COPIES & (HTP_IQ2XXS_GRID_COPIES - 1)) == 0, "grid copies must be a power of 2");
 
 // VTCM layout: nibble table, per-lane grid copy offsets, then HTP_IQ2XXS_GRID_COPIES skewed grid copies
+static void iq_lut_copy_generic(uint8_t * restrict lut, const uint8_t * restrict tbl,
+                                uint32_t grid_bytes, uint32_t grid_copies, uint32_t grid_stride, uint32_t grid_off) {
+    uint16_t __attribute__((aligned(VLEN))) lane_off[64];
+    for (uint32_t h = 0; h < 64; h++) {
+        lane_off[h] = (uint16_t) ((h & (grid_copies - 1u)) * grid_stride);
+    }
+    hvx_vmem(lut) = hvx_vmem(tbl);
+    hvx_vmem(lut + VLEN) = hvx_vmem(lane_off);
+    const uint32_t n_vecs = grid_bytes / VLEN;
+    for (uint32_t i = 0; i < n_vecs; i++) {
+        const HVX_Vector vg = hvx_vmem(tbl + VLEN + i * VLEN);
+        for (uint32_t c = 0; c < grid_copies; c++) {
+            hvx_vmemu(lut + grid_off + c * grid_stride + i * VLEN) = vg;
+        }
+    }
+    iq2xxs_vtcm_lut = lut;
+}
+
+static const uint8_t * iq_lut_cached_addr = NULL;
+static int             iq_lut_cached_type = -1;
+
+void iq_lut_cache_invalidate(void) {
+    iq_lut_cached_addr = NULL;
+    iq_lut_cached_type = -1;
+}
+
+void iq_lut_copy_for_type(uint8_t * restrict lut, int wtype) {
+    if (iq_lut_cached_addr == lut && iq_lut_cached_type == wtype) {
+        iq2xxs_vtcm_lut = lut;
+        return;
+    }
+    iq_lut_cached_addr = lut;
+    iq_lut_cached_type = wtype;
+    switch (wtype) {
+        case HTP_TYPE_IQ2_XXS: iq_lut_copy_generic(lut, htp_iq2xxs_lut, HTP_IQ2XXS_GRID_BYTES, HTP_IQ2XXS_GRID_COPIES, HTP_IQ2XXS_GRID_STRIDE, HTP_IQ2XXS_GRID_OFF); break;
+        case HTP_TYPE_IQ2_XS:  iq_lut_copy_generic(lut, htp_iq2xs_lut,  HTP_IQ2XS_GRID_BYTES,  HTP_IQ2XS_GRID_COPIES,  HTP_IQ2XS_GRID_STRIDE,  HTP_IQ2XS_GRID_OFF);  break;
+        case HTP_TYPE_IQ2_S:   iq_lut_copy_generic(lut, htp_iq2s_lut,   HTP_IQ2S_GRID_BYTES,   HTP_IQ2S_GRID_COPIES,   HTP_IQ2S_GRID_STRIDE,   HTP_IQ2S_GRID_OFF);   break;
+        case HTP_TYPE_IQ3_XXS: iq_lut_copy_generic(lut, htp_iq3xxs_lut, HTP_IQ3XXS_GRID_BYTES, HTP_IQ3XXS_GRID_COPIES, HTP_IQ3XXS_GRID_STRIDE, HTP_IQ3XXS_GRID_OFF); break;
+        default: break;
+    }
+}
+
 void iq2xxs_lut_copy(uint8_t * restrict lut) {
+    iq_lut_cache_invalidate();
     uint16_t __attribute__((aligned(VLEN))) lane_off[HTP_IQ2XXS_LANE_OFF_BYTES / sizeof(uint16_t)];
     for (uint32_t h = 0; h < HTP_IQ2XXS_LANE_OFF_BYTES / sizeof(uint16_t); h++) {
         lane_off[h] = (h & (HTP_IQ2XXS_GRID_COPIES - 1)) * HTP_IQ2XXS_GRID_STRIDE;
@@ -903,6 +947,7 @@ int op_matmul(struct htp_ops_context * octx) {
 }
 
 static int hmx_mm_op_matmul_id(struct htp_ops_context * octx, const struct htp_mmid_mapping * map) {
+    iq_lut_cache_invalidate();
     htp_matmul_tensors_preamble;
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const int n_as = ne02;
@@ -1007,6 +1052,7 @@ static int hmx_mm_op_matmul_id(struct htp_ops_context * octx, const struct htp_m
 }
 
 static int hmx_mm_op_matmul_id_nx(struct htp_ops_context * octx, const struct htp_mmid_mapping * map) {
+    iq_lut_cache_invalidate();
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const uint32_t n_weights = kparams->n_weights;
     const struct htp_tensor * restrict src0 = octx->src[0];

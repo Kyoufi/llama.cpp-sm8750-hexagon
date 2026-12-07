@@ -337,8 +337,14 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
 
-    uint64_t                cached_uid = 0;
-    std::vector<htp_opnode> cached_nodes;
+    struct cached_graph_entry {
+        uint64_t                uid      = 0;
+        uint64_t                last_use = 0;
+        std::vector<htp_opnode> nodes;
+    };
+    static constexpr size_t GRAPH_CACHE_SIZE = 8;
+    cached_graph_entry      graph_cache[GRAPH_CACHE_SIZE];
+    uint64_t                graph_cache_tick = 0;
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -2666,14 +2672,31 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
 
-    const bool cache_hit = graph->uid != 0 && sess->cached_uid == graph->uid;
+    const uint64_t tick = ++sess->graph_cache_tick;
+    size_t slot = ggml_hexagon_session::GRAPH_CACHE_SIZE;
+    if (graph->uid != 0) {
+        for (size_t c = 0; c < ggml_hexagon_session::GRAPH_CACHE_SIZE; ++c) {
+            if (sess->graph_cache[c].uid == graph->uid) {
+                slot = c;
+                break;
+            }
+        }
+    }
+    const bool cache_hit = (slot < ggml_hexagon_session::GRAPH_CACHE_SIZE);
     if (!cache_hit) {
+        // Evict least-recently-used entry
+        slot = 0;
+        for (size_t c = 1; c < ggml_hexagon_session::GRAPH_CACHE_SIZE; ++c) {
+            if (sess->graph_cache[c].last_use < sess->graph_cache[slot].last_use) {
+                slot = c;
+            }
+        }
         ggml_hexagon_graph_repack(graph, sess);
 
         htp_lower_reset_graph(graph);
         htp_fusion_tag_graph(graph);
 
-        auto & nodes = sess->cached_nodes;
+        auto & nodes = sess->graph_cache[slot].nodes;
         nodes.clear();
         nodes.reserve(graph->n_nodes);
 
@@ -2699,10 +2722,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         htp_lower_graph(sess, graph, nodes);
 
-        sess->cached_uid = graph->uid;
+        sess->graph_cache[slot].uid = graph->uid;
     }
+    sess->graph_cache[slot].last_use = tick;
 
-    for (const auto & node : sess->cached_nodes) {
+    for (const auto & node : sess->graph_cache[slot].nodes) {
         sess->enqueue_op(node);
     }
 

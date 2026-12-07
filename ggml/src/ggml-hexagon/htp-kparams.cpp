@@ -420,11 +420,17 @@ static bool htp_kparams_solve_flash_attn(
         const uint32_t DV_pad = hex_round_up(DV, 64);
         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
+        static const bool force_sage = getenv("GGML_HEXAGON_USE_SAGE") && atoi(getenv("GGML_HEXAGON_USE_SAGE")) != 0;
+        const bool use_sage = (!use_w8a8 && force_sage && opt_fa_select == 2 &&
+                               k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                               DK % 32 == 0 && DV % 32 == 0 && DK <= 128 && !sinks);
         const bool has_mask       = (mask != nullptr);
         const bool mask_broadcast = (has_mask && mask->ne[2] == 1);
 
         struct hmx_fa_layout_params lp = {};
-        lp.kernel_type    = use_w8a8 ? HTP_FA_KERNEL_HMX_W8A8 : HTP_FA_KERNEL_HMX_F16;
+        lp.kernel_type    = use_w8a8 ? HTP_FA_KERNEL_HMX_W8A8
+                          : use_sage ? HTP_FA_KERNEL_HMX_SAGE
+                                     : HTP_FA_KERNEL_HMX_F16;
         lp.q_type         = q->type;
         lp.gqa_factor     = G;
         lp.DK             = DK_pad;
@@ -434,9 +440,27 @@ static bool htp_kparams_solve_flash_attn(
         lp.has_mask       = has_mask;
         lp.mask_broadcast = mask_broadcast;
         lp.has_sinks      = (sinks != nullptr);
+        lp.is_q8_kv       = (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0);
 
         if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
             (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
+            if (neq1 >= 64 && nek1 >= 8192 && (nek1 + 511) / 512 <= FA_MAX_KV_BLOCKS) {
+                const uint32_t cand_br[] = { 256, 192, 128, 96, 64 };
+                for (uint32_t cbr : cand_br) {
+                    if (neq1 < cbr || (cbr * G + 31) / 32 > 24) continue;
+                    struct hmx_fa_layout_params try_lp = lp;
+                    try_lp.Br       = cbr;
+                    try_lp.Bc       = 512;
+                    try_lp.pipeline = (!has_mask || mask_broadcast);
+                    struct hmx_fa_vtcm_layout try_L;
+                    hmx_fa_vtcm_layout_build(&try_L, &try_lp);
+                    if (try_L.pipeline && try_L.total_bytes <= vtcm_size) {
+                        lp.Br = try_lp.Br;
+                        lp.Bc = try_lp.Bc;
+                        break;
+                    }
+                }
+            }
             const uint32_t n_kv_blocks = (nek1 + lp.Bc - 1) / lp.Bc;
             kparams->kernel_type = lp.kernel_type;
             if (logit_softcap == 0.0f) {
@@ -450,7 +474,7 @@ static bool htp_kparams_solve_flash_attn(
             kparams->Bc                   = lp.Bc;
             kparams->n_kv_blocks          = (uint16_t) n_kv_blocks;
             kparams->n_hvx                = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
-            kparams->u.hmx.g_br           = hex_align_up(G * lp.Br, use_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
+            kparams->u.hmx.g_br           = hex_align_up(G * lp.Br, (use_w8a8 || use_sage) ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
             if (mask_broadcast) {
                 kparams->flags |= HTP_FA_FLAG_MASK_BCAST;
             }

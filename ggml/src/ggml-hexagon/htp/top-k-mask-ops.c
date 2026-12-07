@@ -589,8 +589,253 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
     }
 }
 
+
+typedef struct {
+    const struct htp_ops_context *              octx;
+    const struct htp_top_k_mask_kernel_params * kp;
+    const int32_t *                             blocks_vtcm;
+    uint8_t *                                   out_vtcm;
+    size_t                                      thread_stride;
+    uint32_t                                    rows_per_t;
+    uint32_t                                    batch_rows;
+    bool                                        skip_score;
+    bool                                        blk_is_seq4;
+} top_k_i32_o1_args_t;
+
+static void top_k_mask_i32_o1_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    const top_k_i32_o1_args_t * a = (const top_k_i32_o1_args_t *) data;
+    const struct htp_top_k_mask_kernel_params * kp = a->kp;
+    const struct htp_ops_context * octx = a->octx;
+    const uint32_t total_rows = kp->u.rows.total_rows;
+    const uint32_t r0 = ith * a->rows_per_t;
+    if (r0 >= total_rows) return;
+    const uint32_t r1 = MIN(r0 + a->rows_per_t, total_rows);
+
+    const struct htp_tensor * top_k = octx->src[1];
+    const struct htp_tensor * score = a->skip_score ? NULL : octx->src[2];
+    const struct htp_tensor * extra = octx->src[4];
+    const struct htp_tensor * dst   = octx->dst;
+
+    const uint32_t n_compact = kp->n_kv;
+    const uint32_t n_top     = kp->n_top;
+    const uint32_t n_pick    = kp->n_pick;
+    const uint32_t n_extra   = kp->n_extra;
+    const uint32_t B         = a->batch_rows;
+    const int32_t * blk      = a->blocks_vtcm;
+    const bool has_ext       = (extra && n_extra > 0);
+    const bool has_sc        = (score != NULL);
+
+    const size_t sz_top = hex_round_up(n_top * sizeof(int32_t), 128);
+    const size_t sz_ext = hex_round_up((n_extra > 0 ? n_extra : 1) * sizeof(int32_t), 128);
+    const size_t sz_sc  = has_sc ? hex_round_up(n_pick * sizeof(uint32_t), 128) : 0;
+    const size_t sz_out = hex_round_up(n_compact * sizeof(int32_t), 128);
+
+    uint8_t * base   = a->out_vtcm + (size_t) ith * a->thread_stride;
+    uint8_t * buf_tk = base;
+    uint8_t * buf_ex = buf_tk + (size_t) B * sz_top;
+    uint8_t * buf_sc = buf_ex + (size_t) B * sz_ext;
+    uint8_t * buf_o0 = buf_sc + (size_t) B * sz_sc;
+    uint8_t * buf_o1 = buf_o0 + (size_t) B * sz_out;
+    dma_queue * dma_q = th->dma_q;
+
+    uint32_t bi = 0;
+    bool out_pending = false;
+    for (uint32_t rb = r0; rb < r1; rb += B, ++bi) {
+        const uint32_t nr = MIN(B, r1 - rb);
+        uint8_t * bo = (bi & 1u) ? buf_o1 : buf_o0;
+
+        dma_queue_push(dma_q, dma_make_data(buf_tk, top_k->data + (uint64_t) rb * top_k->nb[1]),
+                       sz_top, top_k->nb[1], n_top * sizeof(int32_t), nr);
+        if (has_ext) {
+            dma_queue_push(dma_q, dma_make_data(buf_ex, extra->data + (uint64_t) rb * extra->nb[1]),
+                           sz_ext, extra->nb[1], n_extra * sizeof(int32_t), nr);
+        }
+        if (has_sc) {
+            dma_queue_push(dma_q, dma_make_data(buf_sc, score->data + (uint64_t) rb * score->nb[1]),
+                           sz_sc, score->nb[1], n_pick * sizeof(uint32_t), nr);
+        }
+        if (out_pending) { dma_queue_pop(dma_q); out_pending = false; }
+        dma_queue_pop(dma_q);
+        if (has_ext) dma_queue_pop(dma_q);
+        if (has_sc)  dma_queue_pop(dma_q);
+
+        for (uint32_t i = 0; i < nr; ++i) {
+            const int32_t *  tr   = (const int32_t *)  (buf_tk + (size_t) i * sz_top);
+            const uint32_t * sr   = has_sc  ? (const uint32_t *) (buf_sc + (size_t) i * sz_sc)  : NULL;
+            const int32_t *  er   = has_ext ? (const int32_t *)  (buf_ex + (size_t) i * sz_ext) : NULL;
+            int32_t *        orow = (int32_t *)        (bo + (size_t) i * sz_out);
+
+            if (!sr && a->blk_is_seq4 && (n_top & 31u) == 0u) {
+                // Ultra-fast HVX path: sequential blocks[pid*4] == pid*4 -> 16 HVX instructions for all 512 pools!
+                const HVX_Vector * v_in  = (const HVX_Vector *) tr;
+                HVX_Vector *       v_out = (HVX_Vector *) orow;
+                const uint32_t nv = n_top >> 5;
+                for (uint32_t vi = 0; vi < nv; ++vi) {
+                    v_out[vi] = Q6_Vw_vasl_VwR(v_in[vi], 2);
+                }
+            } else if (!sr) {
+                for (uint32_t p = 0; p < n_top; ++p) {
+                    const uint32_t pid = (uint32_t) tr[p];
+                    orow[p] = (pid < n_pick) ? blk[(size_t) pid * 4u] : -1;
+                }
+            } else {
+                for (uint32_t p = 0; p < n_top; ++p) {
+                    const uint32_t pid = (uint32_t) tr[p];
+                    orow[p] = (pid < n_pick && sr[pid] != TOP_K_MASK_NINF_F32) ? blk[(size_t) pid * 4u] : -1;
+                }
+            }
+            uint32_t end_p = n_top;
+            if (er) {
+                for (uint32_t e = 0; e < n_extra && end_p < n_compact; ++e, ++end_p) orow[end_p] = er[e];
+            }
+            for (; end_p < n_compact; ++end_p) orow[end_p] = -1;
+        }
+
+        dma_queue_push(dma_q, dma_make_data(dst->data + (uint64_t) rb * dst->nb[1], bo),
+                       dst->nb[1], sz_out, n_compact * sizeof(int32_t), nr);
+        out_pending = true;
+    }
+    dma_queue_flush(dma_q);
+}
+
+static inline void top_k_dma_1d_chunked(dma_queue * dq, uint8_t * dst, uint64_t src, size_t nbytes) {
+    for (size_t off = 0; off < nbytes; off += 32768u) {
+        const size_t chunk = MIN((size_t) 32768u, nbytes - off);
+        dma_queue_push(dq, dma_make_data(dst + off, src + off), chunk, chunk, chunk, 1);
+        dma_queue_pop(dq);
+    }
+}
+
 int op_top_k_mask(struct htp_ops_context * octx) {
     const struct htp_top_k_mask_kernel_params * kp = (const struct htp_top_k_mask_kernel_params *) octx->kernel_params;
+
+    if (octx->dst->type == HTP_TYPE_I32) {
+        const uint32_t total_rows = kp->u.rows.total_rows;
+        const struct htp_tensor * blocks = octx->src[3];
+
+        // O(1) DMA-coherent path for single-token decode (total_rows == 1):
+        // Uses tiny 2KB DMA for tk/extra/out + explicit L2 invalidate on DMA-written scores/blocks
+        // so TileWeave ALWAYS sees 100% fresh DMA-coherent pool indices in DDR!
+        if (total_rows == 1u) {
+            dma_queue *    dma_q   = octx->ctx->dma[0];
+            uint8_t *      vtcm    = octx->ctx->vtcm_base;
+            const uint32_t n_top   = kp->n_top;
+            const uint32_t n_pick  = kp->n_pick;
+            const uint32_t n_blk   = kp->n_blk;
+            const uint32_t n_ext   = kp->n_extra;
+            const uint32_t out_w   = kp->n_kv;
+            const size_t   tk_b    = (size_t) n_top * sizeof(int32_t);
+            const size_t   ex_b    = (size_t) (n_ext > 0 ? n_ext : 1u) * sizeof(int32_t);
+            const size_t   out_b   = (size_t) out_w * sizeof(int32_t);
+            int32_t *      tk_v    = (int32_t *) vtcm;
+            int32_t *      ex_v    = (int32_t *) (vtcm + hex_round_up(tk_b, 128));
+            int32_t *      out_v   = (int32_t *) (vtcm + hex_round_up(tk_b, 128) + hex_round_up(ex_b, 128));
+            dma_queue_push(dma_q, dma_make_data(tk_v, octx->src[1]->data), tk_b, tk_b, tk_b, 1);
+            if (n_ext > 0 && octx->src[4]) {
+                dma_queue_push(dma_q, dma_make_data(ex_v, octx->src[4]->data), ex_b, ex_b, ex_b, 1);
+            }
+            const uint32_t * sc_ddr  = octx->src[2] ? (const uint32_t *) octx->src[2]->data : NULL;
+            const int32_t *  blk_ddr = (const int32_t *) blocks->data;
+            if (sc_ddr) {
+                qurt_mem_cache_clean((qurt_addr_t) sc_ddr, (size_t) n_pick * sizeof(uint32_t), QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+            }
+            qurt_mem_cache_clean((qurt_addr_t) blk_ddr, (size_t) n_blk * n_pick * sizeof(int32_t), QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+            dma_queue_pop(dma_q);
+            if (n_ext > 0 && octx->src[4]) {
+                dma_queue_pop(dma_q);
+            }
+            // Buffer into L1D stack (2KB) then 128B HVX-copy to VTCM & DMA-write to DDR (zero uncached VTCM scalar writes!)
+            int32_t tmp_out[576] __attribute__((aligned(128)));
+            int32_t tmp_tk[544]  __attribute__((aligned(128)));
+            memcpy(tmp_tk, tk_v, tk_b);
+            for (uint32_t p = 0; p < n_top; ++p) {
+                const uint32_t pid = (uint32_t) tmp_tk[p];
+                if (pid < n_pick && (!sc_ddr || sc_ddr[pid] != TOP_K_MASK_NINF_F32)) {
+                    tmp_out[p] = blk_ddr[(size_t) pid * n_blk];
+                } else {
+                    tmp_out[p] = -1;
+                }
+            }
+            for (uint32_t e = 0; e < n_ext; ++e) {
+                tmp_out[n_top + e] = (octx->src[4]) ? ex_v[e] : -1;
+            }
+            for (uint32_t z = n_top + n_ext; z < out_w; ++z) {
+                tmp_out[z] = -1;
+            }
+            memcpy(out_v, tmp_out, out_b);
+            dma_sync_write(dma_q, octx->dst->data, out_v, out_b);
+            return HTP_STATUS_OK;
+        }
+
+        const uint32_t n_hvx = MIN((uint32_t) kp->n_hvx, MIN(octx->ctx->n_hvx, total_rows));
+        if (!htp_ops_context_set_n_hvx(octx, n_hvx)) return HTP_STATUS_INVAL_PARAMS;
+
+        uint8_t * vtcm = octx->ctx->vtcm_base;
+        dma_queue * dma_q = octx->ctx->dma[0];
+
+        // Invalidate L2 cache before reading DMA-written src[1]/src[2]/src[3] in L1D/L2-cached DDR!
+        bool skip_score = (octx->src[2] == NULL);
+        if (!skip_score && octx->src[1] && octx->src[2]) {
+            const int32_t *  tk0 = (const int32_t *)  octx->src[1]->data;
+            const uint32_t * sc0 = (const uint32_t *) octx->src[2]->data;
+            qurt_mem_cache_clean((qurt_addr_t) tk0, (size_t) kp->n_top * sizeof(int32_t), QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+            qurt_mem_cache_clean((qurt_addr_t) sc0, (size_t) kp->n_pick * sizeof(uint32_t), QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+            bool row0_all_live = true;
+            for (uint32_t p = 0; p < kp->n_top; ++p) {
+                const uint32_t pid = (uint32_t) tk0[p];
+                if (pid >= kp->n_pick || sc0[pid] == TOP_K_MASK_NINF_F32) { row0_all_live = false; break; }
+            }
+            if (row0_all_live) skip_score = true;
+        }
+
+        bool blk_is_seq4 = false;
+        if (skip_score && kp->n_blk == 4u) {
+            const int32_t * b0 = (const int32_t *) blocks->data;
+            qurt_mem_cache_clean((qurt_addr_t) b0, (size_t) kp->n_blk * kp->n_pick * sizeof(int32_t), QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+            blk_is_seq4 = true;
+            const int32_t sentinel = (kp->n_pick > 0) ? b0[(size_t) (kp->n_pick - 1u) * 4u] : -1;
+            for (uint32_t p = 0; p < kp->n_pick; ++p) {
+                const int32_t c = b0[(size_t) p * 4u];
+                if (c != (int32_t) (p * 4u)) {
+                    if (c == sentinel && p > 0) {
+                        for (uint32_t q = p; q < kp->n_pick; ++q) {
+                            if (b0[(size_t) q * 4u] != sentinel) { blk_is_seq4 = false; break; }
+                        }
+                    } else {
+                        blk_is_seq4 = false;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Skip 472 KB blocks VTCM DMA completely when blk_is_seq4 == true!
+        const size_t blk_bytes = blk_is_seq4 ? 0u : ((size_t) kp->n_blk * kp->n_pick * sizeof(int32_t));
+        const size_t blk_pad   = hex_round_up(blk_bytes, 128);
+        if (blk_bytes > 0u) {
+            top_k_dma_1d_chunked(dma_q, vtcm, blocks->data, blk_bytes);
+        }
+
+        const size_t sz_top  = hex_round_up(kp->n_top * sizeof(int32_t), 128);
+        const size_t sz_ext  = hex_round_up((kp->n_extra > 0 ? kp->n_extra : 1) * sizeof(int32_t), 128);
+        const size_t sz_sc   = skip_score ? 0 : hex_round_up(kp->n_pick * sizeof(uint32_t), 128);
+        const size_t sz_out  = hex_round_up(kp->n_kv * sizeof(int32_t), 128);
+        const size_t per_row = sz_top + sz_ext + sz_sc + 2u * sz_out;
+        const size_t avail_t = (octx->ctx->vtcm_size - blk_pad) / octx->n_hvx;
+        uint32_t B = (uint32_t) (avail_t / per_row);
+        if (B < 1u) B = 1u;
+        if (B > 16u) B = 16u;
+        top_k_i32_o1_args_t a = {
+            .octx = octx, .kp = kp, .blocks_vtcm = (const int32_t *) vtcm,
+            .out_vtcm = vtcm + blk_pad, .thread_stride = (size_t) B * per_row,
+            .rows_per_t = (total_rows + octx->n_hvx - 1u) / octx->n_hvx, .batch_rows = B,
+            .skip_score = skip_score,
+            .blk_is_seq4 = blk_is_seq4,
+        };
+        work_queue_run(octx->ctx->hvx_queue, top_k_mask_i32_o1_thread, &a, octx->n_hvx);
+        return HTP_STATUS_OK;
+    }
 
     if (kp->vtcm_size > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;

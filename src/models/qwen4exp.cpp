@@ -906,8 +906,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        static const bool no_tw_qsa = getenv("GGML_HEXAGON_NO_TW_QSA") && atoi(getenv("GGML_HEXAGON_NO_TW_QSA")) != 0;
+        const int64_t n_compact  = ((n_top_pool + inp_kpool->tail_idxs->ne[0] + 31) / 32) * 32; // 544 (2176B = 128B-aligned!)
+        const int64_t pool_elems = inp_kpool->pool_idxs->ne[0] * inp_kpool->pool_idxs->ne[1];
+        ggml_tensor * sel = nullptr;
+        if (!no_tw_qsa && cparams.flash_attn && kpool == 4 && inp_kpool->n_kv >= 4096 && n_compact <= pool_elems) {
+            // Unified O(1) TileWeave sparse QSA: compact [515, n_tokens] I32 pool+tail indices (ZERO dense mask!)
+            ggml_tensor * keep = ggml_view_1d(ctx0, inp_kpool->pool_idxs, n_compact, 0);
+            sel = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+        } else {
+            ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+            sel = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        }
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
@@ -1012,7 +1022,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    GGML_ASSERT((sel->type == GGML_TYPE_I32 || sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 

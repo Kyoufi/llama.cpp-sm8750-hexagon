@@ -34,6 +34,45 @@
 #define HTP_IQ2XXS_GRID_REGION          (HTP_IQ2XXS_GRID_COPIES * HTP_IQ2XXS_GRID_STRIDE)
 #define HTP_IQ2XXS_GRID_OFF             (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_LANE_OFF_BYTES)
 #define HTP_IQ2XXS_LUT_BYTES            ((HTP_IQ2XXS_GRID_OFF + HTP_IQ2XXS_GRID_REGION + 127) & ~127)
+// IQ2_XS: 32 rows x (8B qs + 1B scales) + 8B d_slice = 296 B, 256 B vgather scratch
+#define HTP_TENSOR_TILE_SIZE_IQ2_XS     296
+#define HTP_TENSOR_TILE_SCRATCH_IQ2_XS  256
+#define HTP_IQ2XS_NIBBLE_BYTES          128
+#define HTP_IQ2XS_GRID_BYTES            1024
+#define HTP_IQ2XS_TABLE_BYTES           (HTP_IQ2XS_NIBBLE_BYTES + HTP_IQ2XS_GRID_BYTES)
+#define HTP_IQ2XS_LANE_OFF_BYTES        128
+#define HTP_IQ2XS_GRID_COPIES           16
+#define HTP_IQ2XS_GRID_SKEW             4
+#define HTP_IQ2XS_GRID_STRIDE           (HTP_IQ2XS_GRID_BYTES + HTP_IQ2XS_GRID_SKEW)
+#define HTP_IQ2XS_GRID_REGION           (HTP_IQ2XS_GRID_COPIES * HTP_IQ2XS_GRID_STRIDE)
+#define HTP_IQ2XS_GRID_OFF              (HTP_IQ2XS_NIBBLE_BYTES + HTP_IQ2XS_LANE_OFF_BYTES)
+#define HTP_IQ2XS_LUT_BYTES             ((HTP_IQ2XS_GRID_OFF + HTP_IQ2XS_GRID_REGION + 127) & ~127)
+// IQ2_S: 32 rows x (4B qs_lo + 4B signs + 1B qh + 1B scales) + 8B d_slice = 328 B, 256 B vgather scratch
+#define HTP_TENSOR_TILE_SIZE_IQ2_S      328
+#define HTP_TENSOR_TILE_SCRATCH_IQ2_S   256
+#define HTP_IQ2S_NIBBLE_BYTES           128
+#define HTP_IQ2S_GRID_BYTES             2048
+#define HTP_IQ2S_TABLE_BYTES            (HTP_IQ2S_NIBBLE_BYTES + HTP_IQ2S_GRID_BYTES)
+#define HTP_IQ2S_LANE_OFF_BYTES         128
+#define HTP_IQ2S_GRID_COPIES            8
+#define HTP_IQ2S_GRID_SKEW              4
+#define HTP_IQ2S_GRID_STRIDE            (HTP_IQ2S_GRID_BYTES + HTP_IQ2S_GRID_SKEW)
+#define HTP_IQ2S_GRID_REGION            (HTP_IQ2S_GRID_COPIES * HTP_IQ2S_GRID_STRIDE)
+#define HTP_IQ2S_GRID_OFF               (HTP_IQ2S_NIBBLE_BYTES + HTP_IQ2S_LANE_OFF_BYTES)
+#define HTP_IQ2S_LUT_BYTES              ((HTP_IQ2S_GRID_OFF + HTP_IQ2S_GRID_REGION + 127) & ~127)
+// IQ3_XXS: 32 rows x (8B qs + 4B aux32) + 8B d_slice = 392 B, 512 B vgather scratch
+#define HTP_TENSOR_TILE_SIZE_IQ3_XXS    392
+#define HTP_TENSOR_TILE_SCRATCH_IQ3_XXS 512
+#define HTP_IQ3XXS_NIBBLE_BYTES         128
+#define HTP_IQ3XXS_GRID_BYTES           512
+#define HTP_IQ3XXS_TABLE_BYTES          (HTP_IQ3XXS_NIBBLE_BYTES + HTP_IQ3XXS_GRID_BYTES)
+#define HTP_IQ3XXS_LANE_OFF_BYTES       128
+#define HTP_IQ3XXS_GRID_COPIES          16
+#define HTP_IQ3XXS_GRID_SKEW            4
+#define HTP_IQ3XXS_GRID_STRIDE          (HTP_IQ3XXS_GRID_BYTES + HTP_IQ3XXS_GRID_SKEW)
+#define HTP_IQ3XXS_GRID_REGION          (HTP_IQ3XXS_GRID_COPIES * HTP_IQ3XXS_GRID_STRIDE)
+#define HTP_IQ3XXS_GRID_OFF             (HTP_IQ3XXS_NIBBLE_BYTES + HTP_IQ3XXS_LANE_OFF_BYTES)
+#define HTP_IQ3XXS_LUT_BYTES            ((HTP_IQ3XXS_GRID_OFF + HTP_IQ3XXS_GRID_REGION + 127) & ~127)
 #define HTP_TENSOR_TILE_SIZE_Q4_K   640
 #define HTP_TENSOR_TILE_SIZE_Q5_K   768
 #define HTP_TENSOR_TILE_SIZE_Q6_K   896
@@ -123,6 +162,9 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_MXFP4:  return HTP_TENSOR_TILE_SIZE_MXFP4;
         case HTP_TYPE_NVFP4:  return HTP_TENSOR_TILE_SIZE_NVFP4;
         case HTP_TYPE_IQ2_XXS: return HTP_TENSOR_TILE_SIZE_IQ2_XXS;
+        case HTP_TYPE_IQ2_XS:  return HTP_TENSOR_TILE_SIZE_IQ2_XS;
+        case HTP_TYPE_IQ2_S:   return HTP_TENSOR_TILE_SIZE_IQ2_S;
+        case HTP_TYPE_IQ3_XXS: return HTP_TENSOR_TILE_SIZE_IQ3_XXS;
         case HTP_TYPE_F16:     return HTP_TENSOR_TILE_SIZE_F16;
         case HTP_TYPE_F8_E4M3: return HTP_TENSOR_TILE_SIZE_F8_E4M3;
         default:               return 0;
@@ -139,7 +181,7 @@ static inline uint32_t htp_tensor_get_tile_k(int type) {
 
 static inline uint32_t htp_tensor_get_tile_padded_size(int type) {
     // IQ2_XXS: the last 256 B of the padded tile are the vgather scratch of its vec-dot
-    const uint32_t scratch = (type == HTP_TYPE_IQ2_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XXS : 0u;
+    const uint32_t scratch = (type == HTP_TYPE_IQ2_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XXS : (type == HTP_TYPE_IQ2_XS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XS : (type == HTP_TYPE_IQ2_S) ? HTP_TENSOR_TILE_SCRATCH_IQ2_S : (type == HTP_TYPE_IQ3_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ3_XXS : 0u;
     return (htp_tensor_get_tile_size(type) + scratch + 127u) & ~127u;
 }
 
@@ -162,6 +204,9 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_MXFP4:  return (ne00 / 32) * 17;
         case HTP_TYPE_NVFP4:  return (ne00 / 64) * 36;
         case HTP_TYPE_IQ2_XXS: return (ne00 / 256) * 66;
+        case HTP_TYPE_IQ2_XS:  return (ne00 / 256) * 74;
+        case HTP_TYPE_IQ2_S:   return (ne00 / 256) * 82;
+        case HTP_TYPE_IQ3_XXS: return (ne00 / 256) * 98;
         case HTP_TYPE_Q2_K:   return (ne00 / 256) * 84;
         case HTP_TYPE_Q2_0:   return (ne00 / 64) * 18;
         case HTP_TYPE_Q3_K:   return (ne00 / 256) * 110;

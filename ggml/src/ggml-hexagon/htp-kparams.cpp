@@ -830,7 +830,13 @@ static bool htp_kparams_solve_hmx_mm(
     const uint32_t min_k           = htp_hmx_w8a8_min_k((int) wtype);
     const bool     needs_scale     = ggml_needs_scale((ggml_type) wtype);
     const bool     allow_w8a8      = (opt_mm_select >= 3) && (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
-    if (is_tiled && htp_is_hmx_w8a8_weight_type((int) wtype) && allow_w8a8 &&
+    static const char * w8a8_only = getenv("GGML_HEXAGON_W8A8_ONLY");
+    bool w8a8_type_ok = true;
+    if (w8a8_only && w8a8_only[0]) {
+        const char * tname = ggml_type_name((ggml_type) wtype);
+        w8a8_type_ok = (tname && strstr(w8a8_only, tname) != nullptr);
+    }
+    if (is_tiled && htp_is_hmx_w8a8_weight_type((int) wtype) && allow_w8a8 && w8a8_type_ok &&
         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
         kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;
     }

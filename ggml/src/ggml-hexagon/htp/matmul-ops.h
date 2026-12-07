@@ -94,6 +94,9 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
     switch (wtype) {
         case HTP_TYPE_IQ2_XXS:
+        case HTP_TYPE_IQ2_XS:
+        case HTP_TYPE_IQ2_S:
+        case HTP_TYPE_IQ3_XXS:
         case HTP_TYPE_Q2_K:
         case HTP_TYPE_Q3_K:
         case HTP_TYPE_Q4_K:
@@ -408,7 +411,11 @@ static inline void htp_mm_hmx_get_batched_chunk_costs(
 }
 
 static inline size_t htp_mm_hmx_lut_bytes(int wtype) {
-    return (wtype == HTP_TYPE_IQ2_XXS) ? hex_align_up(HTP_IQ2XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE) : 0;
+    if (wtype == HTP_TYPE_IQ2_XXS) return hex_align_up(HTP_IQ2XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE);
+    if (wtype == HTP_TYPE_IQ2_XS)  return hex_align_up(HTP_IQ2XS_LUT_BYTES,  HTP_MM_HMX_TILE_SIZE);
+    if (wtype == HTP_TYPE_IQ2_S)   return hex_align_up(HTP_IQ2S_LUT_BYTES,   HTP_MM_HMX_TILE_SIZE);
+    if (wtype == HTP_TYPE_IQ3_XXS) return hex_align_up(HTP_IQ3XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE);
+    return 0;
 }
 
 static inline size_t htp_mm_hmx_get_2d_overhead(int wtype, bool pipeline, bool is_matmul_id) {
@@ -480,6 +487,7 @@ struct htp_mm_hvx_vtcm_layout {
     size_t dst_bytes;
     size_t act_raw_bytes;
     size_t lut_bytes;
+    int    lut_type;
 
     size_t total_bytes;
 };
@@ -629,6 +637,8 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
         // Group A: Scales and activation tiles (must not overlap with Group B or C)
         size_t off_group_a = 0;
         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE, !is_w8a8);
+        L->lut_bytes = htp_mm_hmx_lut_bytes(wtype);
+        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_lut, L->lut_bytes, L->lut_bytes > 0);
         VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_area_size);
         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_act_scales, act_scales_size, act_scales_size > 0);
         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
@@ -691,8 +701,7 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
 
         off = off_group_a + hex_smax(group_b_size, group_c_size);
 
-        L->lut_bytes = htp_mm_hmx_lut_bytes(wtype);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_lut, L->lut_bytes, L->lut_bytes > 0);
+
     }
 
     L->total_bytes = off;
@@ -793,7 +802,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     const size_t scale_sz = scale_size > 0 ? htp_mm_round_up(scale_size, 128) : 0;
     size_t dst_sz     = 0;
     size_t act_raw_sz = 0;
-    const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
+    const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_XS) ? HTP_IQ2XS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_S) ? HTP_IQ2S_LUT_BYTES : (wtype == HTP_TYPE_IQ3_XXS) ? HTP_IQ3XXS_LUT_BYTES : 0;
 
     if (is_fused_nx) {
         uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
@@ -904,6 +913,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     L->dst_bytes     = dst_sz;
     L->act_raw_bytes = act_raw_sz;
     L->lut_bytes     = lut_sz;
+    L->lut_type      = wtype;
     L->total_bytes   = off_group_a + hex_smax(group_b_size, group_c_size);
 }
 

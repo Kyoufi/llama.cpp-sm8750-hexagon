@@ -1810,6 +1810,18 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
             mmctx->vec_dot_2x1     = flat_vec_dot_f16_f16_aa_2x1;
             mmctx->vec_dot_2x2     = flat_vec_dot_f16_f16_aa_2x2;
             break;
+        case HTP_TYPE_IQ2_XS:
+            mmctx->vec_dot_32x1 = tiled_vec_dot_iq2xs_32x1;
+            mmctx->vec_dot_32x2 = tiled_vec_dot_iq2xs_32x2;
+            break;
+        case HTP_TYPE_IQ2_S:
+            mmctx->vec_dot_32x1 = tiled_vec_dot_iq2s_32x1;
+            mmctx->vec_dot_32x2 = tiled_vec_dot_iq2s_32x2;
+            break;
+        case HTP_TYPE_IQ3_XXS:
+            mmctx->vec_dot_32x1 = tiled_vec_dot_iq3xxs_32x1;
+            mmctx->vec_dot_32x2 = tiled_vec_dot_iq3xxs_32x2;
+            break;
 
         case HTP_MM_KERNEL_HVX_F32_F32_VTCM:
             quant_task_func        = (act->type == HTP_TYPE_F16) ? quantize_f16_f32 : NULL;

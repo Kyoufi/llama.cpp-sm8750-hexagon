@@ -393,6 +393,16 @@ static void hmx_f16_transfer_act_gathered_worker(const htp_thread_t * th, unsign
     }
 }
 
+static inline uint32_t hmx_f16_col_scale_f16_bits(int weight_type) {
+    if (weight_type == HTP_TYPE_IQ2_XXS || weight_type == HTP_TYPE_IQ2_XS || weight_type == HTP_TYPE_IQ2_S) {
+        return IQ2XXS_D_SCALE_F16;
+    }
+    if (weight_type == HTP_TYPE_IQ3_XXS) {
+        return IQ3XXS_D_SCALE_F16;
+    }
+    return 0x3c00u;
+}
+
 static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_type, bool is_tiled) {
     switch (weight_type) {
         case HTP_TYPE_Q4_0:    return dequantize_tiled_weight_to_fp16_task_q4_0;
@@ -403,6 +413,9 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
         case HTP_TYPE_NVFP4:   return dequantize_tiled_weight_to_fp16_task_nvfp4;
         case HTP_TYPE_F8_E4M3: return dequantize_tiled_weight_to_fp16_task_f8_e4m3;
         case HTP_TYPE_IQ2_XXS: return dequantize_tiled_weight_to_fp16_task_iq2_xxs;
+        case HTP_TYPE_IQ2_XS:  return dequantize_tiled_weight_to_fp16_task_iq2_xs;
+        case HTP_TYPE_IQ2_S:   return dequantize_tiled_weight_to_fp16_task_iq2_s;
+        case HTP_TYPE_IQ3_XXS: return dequantize_tiled_weight_to_fp16_task_iq3_xxs;
         case HTP_TYPE_Q8_0:    return dequantize_tiled_weight_to_fp16_task_q8_0;
         case HTP_TYPE_Q5_0:    return dequantize_tiled_weight_to_fp16_task_q5_0;
         case HTP_TYPE_Q5_1:
@@ -1324,9 +1337,10 @@ int hmx_f16_mm_2d(
     };
     __fp16  * vtcm_scales    = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00)); // scale: 1.0, bias: 0.0 in FP16
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(weight_type)));
     if (L.lut_bytes > 0) {
-        iq2xxs_lut_copy(base + L.off_lut);
+        iq_lut_cache_invalidate();
+        iq_lut_copy_for_type(base + L.off_lut, weight_type);
     }
 
     void * vtcm_bias = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_bias, has_bias);
@@ -1512,7 +1526,7 @@ int hmx_f16_mm_batched(
         dma_queue_pop(params->weight_dma);
     }
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(weight_type)));
 
     FARF(HIGH, "%s: grouped path m=%d k=%d n=%d group=%d streams=%d mc=%zu nc=%zu vtcm=%zu/%zu",
          __func__, params->m, params->k, params->n, group_size, params->ne13,
@@ -2043,9 +2057,10 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(weight_type)));
     if (L.lut_bytes > 0) {
-        iq2xxs_lut_copy(base + L.off_lut);
+        iq_lut_cache_invalidate();
+        iq_lut_copy_for_type(base + L.off_lut, weight_type);
     }
 
     int m_start = 0;
@@ -2591,9 +2606,10 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
         htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
     }
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(octx->src[0]->type)));
     if (L.lut_bytes > 0) {
-        iq2xxs_lut_copy(base + L.off_lut);
+        iq_lut_cache_invalidate();
+        iq_lut_copy_for_type(base + L.off_lut, octx->src[0]->type);
     }
 
     int m_start = 0;
@@ -2771,7 +2787,7 @@ int hmx_f16_mm_id_2d(
     const uint32_t scale_ct_stride   = scale_per_channel ? 32u : 0u;
     const uint32_t scale_c_mask      = scale_per_channel ? ~0u : 0u;
     if (L.lut_bytes > 0) {
-        iq2xxs_lut_copy(vtcm_lut);
+        iq_lut_copy_for_type(vtcm_lut, weight_type);
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);

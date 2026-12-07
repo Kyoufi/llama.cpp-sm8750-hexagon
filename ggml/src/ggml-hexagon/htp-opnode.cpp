@@ -198,6 +198,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
             path = (kparams->flags & HTP_FA_FLAG_PIPELINE) ? "hmx-f16-pipe" : "hmx-f16-seq";
         } else if (type == HTP_FA_KERNEL_HMX_W8A8) {
             path = (kparams->flags & HTP_FA_FLAG_PIPELINE) ? "hmx-w8a8-pipe" : "hmx-w8a8-seq";
+        } else if (type == HTP_FA_KERNEL_HMX_SAGE) {
+            path = (kparams->flags & HTP_FA_FLAG_PIPELINE) ? "hmx-sage-pipe" : "hmx-sage-seq";
         } else if (type == HTP_FA_KERNEL_HVX) {
             path = "hvx";
         }

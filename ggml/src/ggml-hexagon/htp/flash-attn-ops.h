@@ -38,6 +38,7 @@ enum htp_fa_kernel_type {
     HTP_FA_KERNEL_HVX,
     HTP_FA_KERNEL_HMX_F16,
     HTP_FA_KERNEL_HMX_W8A8,
+    HTP_FA_KERNEL_HMX_SAGE,
 };
 
 enum htp_fa_flags {
@@ -143,6 +144,7 @@ struct hmx_fa_vtcm_layout {
     size_t off_o_f32;
     size_t off_do_tiles;
     size_t off_v_scales[2];
+    size_t off_v_row_scales[2];
     size_t off_v_bias[2];
     size_t off_p_scales[2];
     size_t off_exp_mdiff[2];
@@ -190,6 +192,7 @@ struct hmx_fa_layout_params {
     bool   has_mask;
     bool   mask_broadcast;
     bool   has_sinks;
+    bool   is_q8_kv;
 };
 
 // Build the VTCM layout.
@@ -197,6 +200,8 @@ struct hmx_fa_layout_params {
 static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
                                             const struct hmx_fa_layout_params * p) {
     const bool   is_w8a8        = (p->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
+    const bool   is_sage        = (p->kernel_type == HTP_FA_KERNEL_HMX_SAGE);
+    const bool   is_qk8         = (is_w8a8 || is_sage);
     const size_t gqa_factor     = p->gqa_factor;
     const size_t DK             = p->DK;
     const size_t DV             = p->DV;
@@ -209,25 +214,25 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const bool   mask_broadcast = p->mask_broadcast;
     const bool   has_sinks      = p->has_sinks;
 
-    const size_t g_br           = hex_align_up(gqa_factor * Br, is_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
+    const size_t g_br           = hex_align_up(gqa_factor * Br, is_qk8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
     const size_t n_row_tiles_64 = g_br / HMX_W8A8_ACT_TILE_N_ROWS;
     const size_t n_col_tiles    = Bc   / HMX_W8A8_TILE_N_COLS;
     const size_t n_k_tiles      = DK   / HMX_W8A8_TILE_N_COLS;
     const size_t n_v_tiles      = DV   / HMX_W8A8_TILE_N_COLS;
 
-    const size_t q_tile_size = is_w8a8
+    const size_t q_tile_size = is_qk8
         ? (n_row_tiles_64 * n_k_tiles * HMX_W8A8_ACT_TILE_SIZE)
         : hex_align_up(g_br * DK * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t o_tile_size = is_w8a8
         ? 0
         : hex_align_up(g_br * DV * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t k_tile_size = is_w8a8
+    const size_t k_tile_size = is_qk8
         ? hex_align_up(n_col_tiles * n_k_tiles * HMX_W8A8_WT_TILE_SIZE, HTP_FA_HMX_TILE_SIZE)
         : hex_align_up(Bc * DK * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t v_tile_size = is_w8a8
         ? hex_align_up(n_v_tiles * n_col_tiles * HMX_W8A8_WT_TILE_SIZE, HTP_FA_HMX_TILE_SIZE)
         : hex_align_up(Bc * DV * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t s_tile_size = is_w8a8
+    const size_t s_tile_size = is_qk8
         ? (n_row_tiles_64 * n_col_tiles * 2 * HMX_W8A8_ACT_TILE_SIZE)
         : hex_align_up(g_br * Bc * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t p_tile_size = is_w8a8
@@ -242,10 +247,10 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t o_f32_size   = hex_align_up(g_br * DV * sizeof(float), 128);
     const size_t do_tile_size = n_row_tiles_64 * n_v_tiles * 2 * HMX_W8A8_ACT_TILE_SIZE;
 
-    const size_t k_raw_row_padded = is_w8a8
+    const size_t k_raw_row_padded = (is_qk8 || p->is_q8_kv)
         ? hex_round_up((DK / 32) * 34, 128)
         : hex_round_up(DK * sizeof(__fp16), 128);
-    const size_t v_raw_row_padded = is_w8a8
+    const size_t v_raw_row_padded = (is_qk8 || p->is_q8_kv)
         ? hex_round_up((DV / 32) * 34, 128)
         : hex_round_up(DV * sizeof(__fp16), 128);
 
@@ -294,19 +299,22 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off_group_b, off_s_rowmax,      col_vec_size);
     VTCM_LAYOUT_ALLOC(off_group_b, off_p_rowsum,      col_vec_size);
     VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * 4 * n_hvx);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[0],  k_scales_size,  is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[1],  k_scales_size,  is_w8a8 && pipeline);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[0],  k_scales_size,  is_qk8);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[1],  k_scales_size,  is_qk8 && pipeline);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_scales[0],  v_scales_size,  is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_scales[1],  v_scales_size,  is_w8a8 && pipeline);
+    const size_t v_rscales_size = hex_align_up(Bc * 2 + 128, 128);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_row_scales[0], v_rscales_size, is_w8a8);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_row_scales[1], v_rscales_size, is_w8a8 && pipeline);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_scales[0],  p_scales_size,  is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_scales[1],  p_scales_size,  is_w8a8 && pipeline);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_exp_mdiff[0], exp_mdiff_size, is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_exp_mdiff[1], exp_mdiff_size, is_w8a8 && pipeline);
-    if (is_w8a8) {
+    if (is_qk8) {
         off_group_b = hex_align_up(off_group_b, HMX_W8A8_BIAS_BANK_SIZE);
     }
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_bias[0],   k_bias_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_bias[1],   k_bias_size, is_w8a8 && pipeline);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_bias[0],   k_bias_size, is_qk8);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_bias[1],   k_bias_size, is_qk8 && pipeline);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_bias[0],   v_bias_size, is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_bias[1],   v_bias_size, is_w8a8 && pipeline);
 
@@ -332,7 +340,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_qk, 256);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_mask_buf, m_buf_size, has_mask);
     VTCM_LAYOUT_ALLOC(off, off_slopes,        slopes_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_q_scales, q_scales_size, is_w8a8);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_q_scales, q_scales_size, is_qk8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, sinks_size, has_sinks);
 
     L->q_tile_bytes        = q_tile_size;
@@ -441,7 +449,7 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
                                          size_t q_split) {
     const size_t gqa_factor   = p->gqa_factor;
     const size_t n_hvx        = p->n_hvx;
-    const bool   is_w8a8      = (p->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
+    const bool   is_w8a8      = (p->kernel_type == HTP_FA_KERNEL_HMX_W8A8 || p->kernel_type == HTP_FA_KERNEL_HMX_SAGE);
     const size_t T            = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit      = hmx_ceil_div(T, gqa_factor);
     const size_t bc_unit      = HMX_FP16_TILE_N_COLS * 2;  // 64
@@ -458,8 +466,10 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
     }
-    // Cap Bc at 2048 for W8A8 so P * V always runs in 1 superblock (<= 64 tiles of 32)
-    if (is_w8a8 && Bc_limit > 2048) {
+    // Cap Bc at 2048 for W8A8 (64 tiles) and 512 for SageAttention (32-bit cmask <= 1024 & optimal VTCM pipelining!)
+    if (p->kernel_type == HTP_FA_KERNEL_HMX_SAGE && Bc_limit > 512) {
+        Bc_limit = 512;
+    } else if (is_w8a8 && Bc_limit > 2048) {
         Bc_limit = 2048;
     }
     // Cost coefficients calibrated from profiling

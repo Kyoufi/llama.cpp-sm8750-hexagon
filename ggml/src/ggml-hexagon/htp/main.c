@@ -1373,11 +1373,13 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
     }
 
-    // Clean cache at the start of the batch
-    htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
-    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-    hex_l2fetch_block(ctx, ctx->footprint);
-    htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+    // Clean cache at the start of the batch (skip on continuation batches of the same HTP graph since end-of-batch already flushed+invalidated L2)
+    if ((req->flags & HTP_OPBATCH_FLAG_SKIP_PRE_FLUSH) == 0) {
+        htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+        hex_l2fetch_block(ctx, ctx->footprint);
+        htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+    }
 
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
     prep_op_bufs(ctx, bufs, n_bufs);
@@ -1390,8 +1392,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     mdev_group_init(ctx, req);
 
+    const bool use_hmx = (ctx->hmx_queue != NULL) && ((req->flags & HTP_OPBATCH_FLAG_NO_HMX) == 0);
     work_queue_wakeup(ctx->hvx_queue);
-    if (ctx->hmx_queue) {
+    if (use_hmx) {
         hmx_queue_wakeup(ctx->hmx_queue);
     }
 
@@ -1420,7 +1423,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
 
     dma_proxy_flush(ctx->dma_proxy);
-    if (ctx->hmx_queue) {
+    if (use_hmx) {
         hmx_queue_suspend(ctx->hmx_queue);
         hmx_queue_flush(ctx->hmx_queue);
     }

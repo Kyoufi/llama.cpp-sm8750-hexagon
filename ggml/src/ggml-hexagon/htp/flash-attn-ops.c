@@ -42,8 +42,9 @@ struct hvx_fa_ddr_spad {
     __fp16   slopes[512];
     uint16_t active_blocks[FA_MAX_KV_BLOCKS];
     uint16_t thread_active_blocks[HTP_MAX_NHVX][FA_MAX_KV_BLOCKS] __attribute__((aligned(128)));
-    float    split_m[HTP_MAX_NHVX][FA_HVX_G_MAX] __attribute__((aligned(128)));
-    float    split_s[HTP_MAX_NHVX][FA_HVX_G_MAX] __attribute__((aligned(128)));
+#define FA_MAX_SPLIT_TASKS 32
+    float    split_m[FA_MAX_SPLIT_TASKS][FA_HVX_G_MAX] __attribute__((aligned(128)));
+    float    split_s[FA_MAX_SPLIT_TASKS][FA_HVX_G_MAX] __attribute__((aligned(128)));
 };
 
 struct hmx_fa_ddr_spad {
@@ -1223,22 +1224,13 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
     const struct htp_tensor * mask = octx->src[3];
 
     const uint32_t splits_per_kv = factx->splits_per_kv;
-    const uint32_t n_workers     = factx->n_kv_local * splits_per_kv;
-    if (ith >= n_workers) {
+    const uint32_t n_tasks       = factx->n_kv_local * splits_per_kv;
+    if (ith >= n_tasks) {
         return;
     }
-
-    const uint32_t kv_local  = ith / splits_per_kv;
-    const uint32_t split_idx = ith % splits_per_kv;
-    const uint32_t kv_head   = factx->kv_head_start + kv_local;
-    const uint32_t G         = factx->G;
-    const uint32_t q_base    = kv_head * G;
-
+    const uint32_t G           = factx->G;
     const uint32_t base_blocks = factx->n_active_blocks / splits_per_kv;
     const uint32_t rem_blocks  = factx->n_active_blocks % splits_per_kv;
-    const uint32_t step_start  = split_idx * base_blocks + MIN(split_idx, rem_blocks);
-    const uint32_t step_count  = base_blocks + (split_idx < rem_blocks ? 1 : 0);
-    const uint32_t step_end    = step_start + step_count;
 
     const uint32_t DK   = k->ne[0];
     const uint32_t DV   = v->ne[0];
@@ -1262,8 +1254,6 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
     uint8_t * spad_k = factx->spad_k + factx->size_k_block * 2 * ith;
     uint8_t * spad_v = factx->spad_v + factx->size_v_block * 2 * ith;
     uint8_t * spad_m = factx->spad_m + (mask ? factx->size_m_block * HVX_FA_DMA_CACHE_SIZE : 0) * ith;
-    uint8_t * spad_a = factx->spad_a + factx->size_vkq_acc * ith;
-
     dma_cache_dm * m_cache = &factx->m_cache[ith];
     dma_cache_dm_init(m_cache, spad_m, factx->size_m_block, HVX_FA_DMA_CACHE_SIZE);
 
@@ -1279,6 +1269,16 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
     float     M_vals[FA_HVX_G_MAX];
     uint8_t * q_ptrs[FA_HVX_G_MAX];
     float *   vkq_ptrs[FA_HVX_G_MAX];
+
+    for (uint32_t task = ith; task < n_tasks; task += nth) {
+        const uint32_t kv_local  = task / splits_per_kv;
+        const uint32_t split_idx = task % splits_per_kv;
+        const uint32_t kv_head   = factx->kv_head_start + kv_local;
+        const uint32_t q_base    = kv_head * G;
+        const uint32_t step_start = split_idx * base_blocks + MIN(split_idx, rem_blocks);
+        const uint32_t step_count = base_blocks + (split_idx < rem_blocks ? 1 : 0);
+        const uint32_t step_end   = step_start + step_count;
+        uint8_t * spad_a          = factx->spad_a + factx->size_vkq_acc * task;
 
     for (uint32_t g = 0; g < G; ++g) {
         const uint32_t qh = q_base + g;
@@ -1381,12 +1381,11 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
         }
     }
 
-    for (uint32_t g = 0; g < G; ++g) {
-        factx->ddr->split_m[ith][g] = M_vals[g];
-        factx->ddr->split_s[ith][g] = S_vals[g];
+        for (uint32_t g = 0; g < G; ++g) {
+            factx->ddr->split_m[task][g] = M_vals[g];
+            factx->ddr->split_s[task][g] = S_vals[g];
+        }
     }
-
-    (void) nth;
 }
 
 static void flash_attn_ext_f16_split_merge_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -1420,7 +1419,7 @@ static void flash_attn_ext_f16_split_merge_thread(const htp_thread_t * th, unsig
 
     float diffs[32]   __attribute__((aligned(128)));
     float weights[32] __attribute__((aligned(128)));
-    float scales[HTP_MAX_NHVX];
+    float scales[FA_MAX_SPLIT_TASKS];
 
     uint32_t kv_local = h_start / G;
     uint32_t g        = h_start % G;
@@ -1541,8 +1540,8 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_int8kv_256(
         if (r0_valid && r1_valid) {
             const uint8_t * s0 = src_q8 + (size_t) r * row_byte_stride;
             const uint8_t * s1 = s0 + row_byte_stride;
-            const HVX_Vector vs0 = Q6_Vh_vsplat_R((int32_t) *(const uint16_t *) (s0 + 268));
-            const HVX_Vector vs1 = Q6_Vh_vsplat_R((int32_t) *(const uint16_t *) (s1 + 268));
+            const HVX_Vector vs0 = hvx_vec_repl_f16(Q6_V_vror_VR(*(const HVX_UVector *) (s0 + 144), 124));
+            const HVX_Vector vs1 = hvx_vec_repl_f16(Q6_V_vror_VR(*(const HVX_UVector *) (s1 + 144), 124));
 
             const HVX_VectorPair p0a = Q6_Wh_vunpack_Vb(*(const HVX_Vector *) (s0 + 0));
             const HVX_VectorPair p1a = Q6_Wh_vunpack_Vb(*(const HVX_Vector *) (s1 + 0));
@@ -1596,11 +1595,11 @@ static __attribute__((noinline)) void fa_v_dequant_interleave_int8kv_256(
         const uint32_t r1_half  = (r & 31u) >> 1;
         __fp16 *       tb       = tiles_out + (size_t) r0 * HMX_FP16_TILE_N_ELMS;
         const uint8_t *  s0  = src_q8 + (size_t) r * row_byte_stride;
-        const HVX_Vector vs0 = Q6_Vh_vsplat_R((int32_t) *(const uint16_t *) (s0 + 268));
+        const HVX_Vector vs0 = hvx_vec_repl_f16(Q6_V_vror_VR(*(const HVX_UVector *) (s0 + 144), 124));
 
         if (r1_valid) {
             const uint8_t *  s1  = s0 + row_byte_stride;
-            const HVX_Vector vs1 = Q6_Vh_vsplat_R((int32_t) *(const uint16_t *) (s1 + 268));
+            const HVX_Vector vs1 = hvx_vec_repl_f16(Q6_V_vror_VR(*(const HVX_UVector *) (s1 + 144), 124));
 
             const HVX_VectorPair p0a = Q6_Wh_vunpack_Vb(*(const HVX_Vector *) (s0 + 0));
             const HVX_VectorPair p1a = Q6_Wh_vunpack_Vb(*(const HVX_Vector *) (s1 + 0));
@@ -6993,16 +6992,15 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
         dma_queue_pop(dma_q);
     }
 
-    const bool can_split_kv =
+    const bool can_split_base =
         (neq1 == 1) &&
         (neq3 == 1) &&
         (k->ne[2] == v->ne[2]) &&
         (!has_mask || mask->ne[2] == 1) &&
-        (n_kv_local > 0 && n_kv_local < n_hvx) &&
-        (factx.G > 0 && factx.G <= FA_HVX_G_MAX) &&
-        (factx.n_active_blocks >= 4);
+        (n_kv_local > 0) &&
+        (factx.G > 0 && factx.G <= FA_HVX_G_MAX);
 
-    if (can_split_kv) {
+    if (can_split_base && n_kv_local < n_hvx && factx.n_active_blocks >= 4) {
         const uint32_t max_splits = MIN(n_hvx / n_kv_local, factx.n_active_blocks / 2);
         if (max_splits >= 2) {
             factx.splits_per_kv = max_splits;
@@ -7011,6 +7009,32 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
             work_queue_run(octx->ctx->hvx_queue, flash_attn_ext_f16_split_kv_thread, &factx, n_workers);
             work_queue_run(octx->ctx->hvx_queue, flash_attn_ext_f16_split_merge_thread, &factx, n_merge);
             return HTP_STATUS_OK;
+        }
+    }
+
+    // Balanced multi-task split-K when n_kv_local > n_hvx and doesn't divide evenly (e.g. 8 KV heads on 6 HVX -> 24 tasks = 4/thread!)
+    if (can_split_base && n_kv_local > n_hvx && (n_kv_local % n_hvx) != 0 && factx.n_active_blocks >= 6) {
+        // Find smallest splits_per_kv in {2, 3} that makes n_kv_local * splits divisible by n_hvx (or 2 if fits)
+        uint32_t best_splits = 0;
+        for (uint32_t sp = 2; sp <= 3; ++sp) {
+            if (n_kv_local * sp <= FA_MAX_SPLIT_TASKS && ((n_kv_local * sp) % n_hvx) == 0 && factx.n_active_blocks >= sp * 2) {
+                best_splits = sp;
+                break;
+            }
+        }
+        if (best_splits >= 2) {
+            const uint32_t n_tasks = n_kv_local * best_splits;
+            const size_t acc_per_task = hex_round_up(v->ne[0] * sizeof(float), 256) * factx.G;
+            const size_t acc_off      = hex_round_up(L.total_bytes, 256);
+            if (acc_off + (size_t) n_tasks * acc_per_task <= octx->ctx->vtcm_size) {
+                factx.spad_a        = base + acc_off;
+                factx.size_vkq_acc  = acc_per_task;
+                factx.splits_per_kv = best_splits;
+                const uint32_t n_merge = MIN(n_hvx, n_kv_local * factx.G);
+                work_queue_run(octx->ctx->hvx_queue, flash_attn_ext_f16_split_kv_thread, &factx, n_hvx);
+                work_queue_run(octx->ctx->hvx_queue, flash_attn_ext_f16_split_merge_thread, &factx, n_merge);
+                return HTP_STATUS_OK;
+            }
         }
     }
 

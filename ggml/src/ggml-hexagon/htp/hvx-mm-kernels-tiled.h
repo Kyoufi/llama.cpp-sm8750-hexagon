@@ -2310,26 +2310,32 @@ static void tiled_vec_dot_iq3xxs_32x2(const uint32_t n, void * restrict s0, void
 static void tiled_vec_dot_iq3s_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y_q = vy;
-    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_S);
+    const uint32_t stride = HTP_TENSOR_TILE_SIZE_IQ3_S; // 480B 1D contiguous DMA!
+    const uint32_t n_k_tiles = n / 32;
+    // Double-buffered 2 x 512B vgather scratch safely placed at end of VTCM slot (allocated >= n_k_tiles * 1024)
+    HVX_Vector * scr0 = (HVX_Vector *) (((uintptr_t) (tile_ptr + (size_t) n_k_tiles * stride) + 127u) & ~(uintptr_t) 127u);
+    HVX_Vector * scr1 = scr0 + 4;
     HVX_Vector v_sum_float = Q6_V_vzero();
-    uint32_t n_k_tiles = n / 32;
-    HVX_Vector v_sgn = iq3s_gather_issue(tile_ptr);
+    HVX_Vector v_sgn = iq3s_gather_issue_u(tile_ptr, scr0);
     for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
-        HVX_Vector v_d = iq3s_load_d(tile_ptr + kb * padded);
+        HVX_Vector v_d = iq3s_load_d_u(tile_ptr + (size_t) kb * stride);
+        HVX_Vector v_sb = Q6_V_vzero();
         for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
             const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
+            HVX_Vector * cur_scr = (kt & 1u) ? scr1 : scr0;
+            HVX_Vector * nxt_scr = (kt & 1u) ? scr0 : scr1;
             HVX_Vector v_c[4], v_w[8], v_ls;
-            iq3s_gather_wait(tile_ptr + kt * padded, v_c);
+            iq3s_gather_wait_u(cur_scr, v_c);
             HVX_Vector cur_sgn = v_sgn;
-            if (kt + 1 < n_k_tiles) v_sgn = iq3s_gather_issue(tile_ptr + (kt + 1) * padded);
-            iq3s_decode_expand(tile_ptr + kt * padded, v_c, cur_sgn, v_w, &v_ls);
+            if (kt + 1 < n_k_tiles) v_sgn = iq3s_gather_issue_u(tile_ptr + (size_t) (kt + 1) * stride, nxt_scr);
+            iq3s_decode_expand_u(tile_ptr + (size_t) kt * stride, v_c, cur_sgn, v_w, &v_ls);
             HVX_Vector v_sum = Q6_V_vzero();
             #pragma unroll
             for (int g = 0; g < 8; g++) v_sum = Q6_Vw_vrmpyacc_VwVbVb(v_sum, v_w[g], v_act[g]);
-            HVX_Vector v_da = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_act[8])));
-            HVX_Vector v_t  = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum), Q6_Vsf_equals_Vw(v_ls));
-            v_sum_float = hvx_vec_add_f32_f32(v_sum_float, hvx_vec_mul_f32_f32(v_t, v_da));
+            HVX_Vector v_t = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum), Q6_Vsf_equals_Vw(v_ls));
+            v_sb = hvx_vec_add_f32_f32(v_sb, hvx_vec_mul_f32_f32(v_t, Q6_V_lo_W(hvx_vec_f16_to_f32(v_act[8]))));
         }
+        v_sum_float = hvx_vec_add_f32_f32(v_sum_float, hvx_vec_mul_f32_f32(v_sb, v_d));
     }
     store_row(s, valid_rows, v_sum_float, sz);
 }
@@ -2337,29 +2343,34 @@ static void tiled_vec_dot_iq3s_32x2(const uint32_t n, void * restrict s0, void *
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y0_q = vy0;
     const uint8_t * restrict y1_q = vy1;
-    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_S);
+    const uint32_t stride = HTP_TENSOR_TILE_SIZE_IQ3_S;
+    const uint32_t n_k_tiles = n / 32;
+    HVX_Vector * scr0 = (HVX_Vector *) (((uintptr_t) (tile_ptr + (size_t) n_k_tiles * stride) + 127u) & ~(uintptr_t) 127u);
+    HVX_Vector * scr1 = scr0 + 4;
     HVX_Vector v_sum_c0 = Q6_V_vzero(), v_sum_c1 = Q6_V_vzero();
-    uint32_t n_k_tiles = n / 32;
-    HVX_Vector v_sgn = iq3s_gather_issue(tile_ptr);
+    HVX_Vector v_sgn = iq3s_gather_issue_u(tile_ptr, scr0);
     for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
-        HVX_Vector v_d = iq3s_load_d(tile_ptr + kb * padded);
+        HVX_Vector v_d = iq3s_load_d_u(tile_ptr + (size_t) kb * stride);
+        HVX_Vector sb0 = Q6_V_vzero(), sb1 = Q6_V_vzero();
         for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
             const HVX_Vector * restrict v_a0 = (const HVX_Vector *) (y0_q + kt * 1152);
             const HVX_Vector * restrict v_a1 = (const HVX_Vector *) (y1_q + kt * 1152);
+            HVX_Vector * cur_scr = (kt & 1u) ? scr1 : scr0;
+            HVX_Vector * nxt_scr = (kt & 1u) ? scr0 : scr1;
             HVX_Vector v_c[4], v_w[8], v_ls;
-            iq3s_gather_wait(tile_ptr + kt * padded, v_c);
+            iq3s_gather_wait_u(cur_scr, v_c);
             HVX_Vector cur_sgn = v_sgn;
-            if (kt + 1 < n_k_tiles) v_sgn = iq3s_gather_issue(tile_ptr + (kt + 1) * padded);
-            iq3s_decode_expand(tile_ptr + kt * padded, v_c, cur_sgn, v_w, &v_ls);
+            if (kt + 1 < n_k_tiles) v_sgn = iq3s_gather_issue_u(tile_ptr + (size_t) (kt + 1) * stride, nxt_scr);
+            iq3s_decode_expand_u(tile_ptr + (size_t) kt * stride, v_c, cur_sgn, v_w, &v_ls);
             HVX_Vector s0v = Q6_V_vzero(), s1v = Q6_V_vzero();
             #pragma unroll
             for (int g = 0; g < 8; g++) { s0v = Q6_Vw_vrmpyacc_VwVbVb(s0v, v_w[g], v_a0[g]); s1v = Q6_Vw_vrmpyacc_VwVbVb(s1v, v_w[g], v_a1[g]); }
             HVX_Vector lsf = Q6_Vsf_equals_Vw(v_ls);
-            HVX_Vector da0 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a0[8])));
-            HVX_Vector da1 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a1[8])));
-            v_sum_c0 = hvx_vec_add_f32_f32(v_sum_c0, hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s0v), lsf), da0));
-            v_sum_c1 = hvx_vec_add_f32_f32(v_sum_c1, hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s1v), lsf), da1));
+            sb0 = hvx_vec_add_f32_f32(sb0, hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s0v), lsf), Q6_V_lo_W(hvx_vec_f16_to_f32(v_a0[8]))));
+            sb1 = hvx_vec_add_f32_f32(sb1, hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s1v), lsf), Q6_V_lo_W(hvx_vec_f16_to_f32(v_a1[8]))));
         }
+        v_sum_c0 = hvx_vec_add_f32_f32(v_sum_c0, hvx_vec_mul_f32_f32(sb0, v_d));
+        v_sum_c1 = hvx_vec_add_f32_f32(v_sum_c1, hvx_vec_mul_f32_f32(sb1, v_d));
     }
     store_row(s0, valid_rows, v_sum_c0, sz0);
     store_row(s1, valid_rows, v_sum_c1, sz1);

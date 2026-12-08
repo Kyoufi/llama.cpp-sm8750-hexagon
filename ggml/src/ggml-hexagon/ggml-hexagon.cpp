@@ -918,6 +918,14 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 #ifndef _WIN32
         get_tiled_disk_cache().write_entry(tensor, data, size, tiled_bytes);
+        // Release source mmap pages immediately after repacking to prevent 11+ GiB page-cache spike & kswapd thrashing
+        if (size >= 256 * 1024) {
+            const uintptr_t p_beg = ((uintptr_t) data + 4095u) & ~(uintptr_t) 4095u;
+            const uintptr_t p_end = ((uintptr_t) data + size) & ~(uintptr_t) 4095u;
+            if (p_end > p_beg) {
+                madvise((void *) p_beg, p_end - p_beg, MADV_DONTNEED);
+            }
+        }
 #endif
         return;
     }

@@ -97,6 +97,7 @@ static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
         case HTP_TYPE_IQ2_XS:
         case HTP_TYPE_IQ2_S:
         case HTP_TYPE_IQ3_XXS:
+        case HTP_TYPE_IQ3_S:
         case HTP_TYPE_Q2_K:
         case HTP_TYPE_Q3_K:
         case HTP_TYPE_Q4_K:
@@ -308,7 +309,9 @@ enum htp_mm_hvx_act_format {
 };
 
 static inline int htp_mm_tiled_weight_type(int wtype) {
-    return (wtype == HTP_TYPE_F32 || wtype == HTP_TYPE_BF16) ? HTP_TYPE_F16 : wtype;
+    if (wtype == HTP_TYPE_F32 || wtype == HTP_TYPE_BF16) return HTP_TYPE_F16;
+    if (wtype == HTP_TYPE_IQ4_XS)                        return HTP_TYPE_IQ4_NL;
+    return wtype;
 }
 
 static inline enum htp_mm_hvx_act_format htp_mm_get_hvx_act_format(int weight_type) {
@@ -415,6 +418,7 @@ static inline size_t htp_mm_hmx_lut_bytes(int wtype) {
     if (wtype == HTP_TYPE_IQ2_XS)  return hex_align_up(HTP_IQ2XS_LUT_BYTES,  HTP_MM_HMX_TILE_SIZE);
     if (wtype == HTP_TYPE_IQ2_S)   return hex_align_up(HTP_IQ2S_LUT_BYTES,   HTP_MM_HMX_TILE_SIZE);
     if (wtype == HTP_TYPE_IQ3_XXS) return hex_align_up(HTP_IQ3XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE);
+    if (wtype == HTP_TYPE_IQ3_S)   return hex_align_up(HTP_IQ3S_LUT_BYTES,   HTP_MM_HMX_TILE_SIZE);
     return 0;
 }
 
@@ -802,7 +806,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     const size_t scale_sz = scale_size > 0 ? htp_mm_round_up(scale_size, 128) : 0;
     size_t dst_sz     = 0;
     size_t act_raw_sz = 0;
-    const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_XS) ? HTP_IQ2XS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_S) ? HTP_IQ2S_LUT_BYTES : (wtype == HTP_TYPE_IQ3_XXS) ? HTP_IQ3XXS_LUT_BYTES : 0;
+    const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_XS) ? HTP_IQ2XS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_S) ? HTP_IQ2S_LUT_BYTES : (wtype == HTP_TYPE_IQ3_XXS) ? HTP_IQ3XXS_LUT_BYTES : (wtype == HTP_TYPE_IQ3_S) ? HTP_IQ3S_LUT_BYTES : 0;
 
     if (is_fused_nx) {
         uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);

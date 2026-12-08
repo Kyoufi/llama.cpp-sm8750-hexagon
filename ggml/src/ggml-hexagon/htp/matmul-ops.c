@@ -81,6 +81,7 @@ void iq_lut_copy_for_type(uint8_t * restrict lut, int wtype) {
         case HTP_TYPE_IQ2_XS:  iq_lut_copy_generic(lut, htp_iq2xs_lut,  HTP_IQ2XS_GRID_BYTES,  HTP_IQ2XS_GRID_COPIES,  HTP_IQ2XS_GRID_STRIDE,  HTP_IQ2XS_GRID_OFF);  break;
         case HTP_TYPE_IQ2_S:   iq_lut_copy_generic(lut, htp_iq2s_lut,   HTP_IQ2S_GRID_BYTES,   HTP_IQ2S_GRID_COPIES,   HTP_IQ2S_GRID_STRIDE,   HTP_IQ2S_GRID_OFF);   break;
         case HTP_TYPE_IQ3_XXS: iq_lut_copy_generic(lut, htp_iq3xxs_lut, HTP_IQ3XXS_GRID_BYTES, HTP_IQ3XXS_GRID_COPIES, HTP_IQ3XXS_GRID_STRIDE, HTP_IQ3XXS_GRID_OFF); break;
+        case HTP_TYPE_IQ3_S:   iq_lut_copy_generic(lut, htp_iq3s_lut,   HTP_IQ3S_GRID_BYTES,   HTP_IQ3S_GRID_COPIES,   HTP_IQ3S_GRID_STRIDE,   HTP_IQ3S_GRID_OFF);   break;
         default: break;
     }
 }

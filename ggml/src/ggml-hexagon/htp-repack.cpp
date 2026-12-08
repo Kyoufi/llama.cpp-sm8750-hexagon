@@ -378,6 +378,55 @@ static inline void unpack_4bit_wb_row(uint8_t * qs, const uint8_t * tile_src, in
     }
 }
 
+static void repack_iq4_xs_to_iq4_nl_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(offset == 0);
+    GGML_UNUSED(size);
+
+    const int64_t ne0 = t->ne[0];
+    const int64_t ne1 = t->ne[1];
+    const int64_t ne2 = t->ne[2];
+    const int64_t ne3 = t->ne[3];
+    GGML_ASSERT(ne0 % QK_K == 0);
+
+    const int64_t nb_sb       = ne0 / QK_K;
+    const int64_t n_k_tiles   = ne0 / 32;
+    const int64_t n_col_tiles = (ne1 + 31) / 32;
+    const int64_t n_slices    = ne2 * ne3;
+
+    const block_iq4_xs * src = (const block_iq4_xs *) data;
+    uint8_t *            dst = (uint8_t *) t->data;
+
+    for (int64_t sl = 0; sl < n_slices; ++sl) {
+        const block_iq4_xs * src_slice = src + sl * ne1 * nb_sb;
+        uint8_t *            dst_slice = dst + sl * n_col_tiles * n_k_tiles * HTP_TENSOR_TILE_SIZE_IQ4_NL;
+        for (int64_t ct = 0; ct < n_col_tiles; ++ct) {
+            uint8_t * dst_ct = dst_slice + ct * n_k_tiles * HTP_TENSOR_TILE_SIZE_IQ4_NL;
+            for (int64_t sb = 0; sb < nb_sb; ++sb) {
+                for (int ib = 0; ib < 8; ++ib) {
+                    uint8_t *   tile_dst  = dst_ct + (sb * 8 + ib) * HTP_TENSOR_TILE_SIZE_IQ4_NL;
+                    ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
+                    for (int row = 0; row < 32; ++row) {
+                        const int64_t r = ct * 32 + row;
+                        if (r < ne1) {
+                            const block_iq4_xs & b = src_slice[r * nb_sb + sb];
+                            repack_4bit_wb_row(b.qs + ib * 16, tile_dst, row);
+                            const int ls = ((b.scales_l[ib / 2] >> (4 * (ib & 1))) & 0xf) |
+                                           (((b.scales_h >> (2 * ib)) & 3) << 4);
+                            const float dl = GGML_FP16_TO_FP32(b.d) * (ls - 32);
+                            scale_dst[row] = GGML_FP32_TO_FP16(dl);
+                        } else {
+                            for (int i = 0; i < 4; ++i) {
+                                memset(tile_dst + i * 128 + row * 4, 0, 4);
+                            }
+                            scale_dst[row] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
     repack_to_tiled_grid_32<block_q4_0, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q4_0,
         [](uint8_t * tile_dst, const block_q4_0 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
@@ -1551,6 +1600,36 @@ static void repack_tiled_iq2_s(void * data, const ggml_tensor * t, size_t offset
         });
 }
 
+// --- IQ3_S (456 B tile: 256 B qs + 128 B signs + 32 B qh + 32 B scales + 8 B d_slice) ---
+static void repack_iq3_s_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    repack_kquant_to_tiled_grid<block_iq3_s>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_S,
+        [](uint8_t * tile, const block_iq3_s * b, int row, int kt_local) {
+            memcpy(tile +       row * 8, &b->qs[kt_local * 8],    8);
+            memcpy(tile + 256 + row * 4, &b->signs[kt_local * 4], 4);
+            tile[384 + row] = b->qh[kt_local];
+            tile[416 + row] = (uint8_t) ((b->scales[kt_local / 2] >> (4 * (kt_local & 1))) & 0x0F);
+            if (row / 4 == kt_local) {
+                ((ggml_half *) (tile + 448))[row % 4] = b->d;
+            }
+        });
+}
+static void repack_tiled_iq3_s(void * data, const ggml_tensor * t, size_t offset, size_t size) {
+    unpack_kquant_from_tiled_grid<block_iq3_s>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_S,
+        [](block_iq3_s * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
+            memset(b->scales, 0, sizeof(b->scales));
+            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
+                const uint8_t * tile = sb_tiles + kt_local * tile_size;
+                memcpy(&b->qs[kt_local * 8],    tile +       row * 8, 8);
+                memcpy(&b->signs[kt_local * 4], tile + 256 + row * 4, 4);
+                b->qh[kt_local] = tile[384 + row];
+                b->scales[kt_local / 2] |= (uint8_t) ((tile[416 + row] & 0x0F) << (4 * (kt_local & 1)));
+                if (row / 4 == kt_local) {
+                    b->d = ((const ggml_half *) (tile + 448))[row % 4];
+                }
+            }
+        });
+}
+
 // --- IQ3_XXS (lossless 392 B tile: 256 B qs + 128 B aux32 + 8 B d_slice) ---
 static void repack_iq3_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
     repack_kquant_to_tiled_grid<block_iq3_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
@@ -1741,6 +1820,9 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
         case GGML_TYPE_IQ4_NL:
             repack_q4_0_tiled(tensor, data, 0, size);
             break;
+        case GGML_TYPE_IQ4_XS:
+            repack_iq4_xs_to_iq4_nl_tiled(tensor, data, 0, size);
+            break;
         case GGML_TYPE_Q4_1:
             repack_q4_1_tiled(tensor, data, 0, size);
             break;
@@ -1773,6 +1855,9 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
             break;
         case GGML_TYPE_IQ3_XXS:
             repack_iq3_xxs_tiled(tensor, data, 0, size);
+            break;
+        case GGML_TYPE_IQ3_S:
+            repack_iq3_s_tiled(tensor, data, 0, size);
             break;
         case GGML_TYPE_Q2_0:
             repack_q2_0_tiled(tensor, data, 0, size);
@@ -1852,6 +1937,9 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
             break;
         case GGML_TYPE_IQ3_XXS:
             repack_tiled_iq3_xxs(data, tensor, offset, size);
+            break;
+        case GGML_TYPE_IQ3_S:
+            repack_tiled_iq3_s(data, tensor, offset, size);
             break;
         case GGML_TYPE_Q2_0:
             repack_tiled_q2_0(data, tensor, offset, size);

@@ -1453,6 +1453,9 @@ struct ggml_hexagon_opbatch {
             if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16) {
                 h.type  = GGML_TYPE_F16;
                 h.nb[0] = sizeof(ggml_fp16_t);
+            } else if (t->type == GGML_TYPE_IQ4_XS) {
+                h.type  = GGML_TYPE_IQ4_NL;
+                h.nb[0] = ggml_type_size(GGML_TYPE_IQ4_NL);
             } else {
                 h.nb[0] = t->nb[0];
             }
@@ -3671,7 +3674,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_IQ2_XS  == (unsigned int) GGML_TYPE_IQ2_XS,  "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ2_S   == (unsigned int) GGML_TYPE_IQ2_S,   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ3_XXS == (unsigned int) GGML_TYPE_IQ3_XXS, "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ3_S   == (unsigned int) GGML_TYPE_IQ3_S,   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ4_XS == (unsigned int) GGML_TYPE_IQ4_XS,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q4_K == (unsigned int) GGML_TYPE_Q4_K,
                   "please update hexagon_type to match ggml_type");

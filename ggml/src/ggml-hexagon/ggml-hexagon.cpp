@@ -35,6 +35,8 @@
 #    include <sal.h>
 #else
 #    include <semaphore.h>
+#    include <fcntl.h>
+#    include <sys/stat.h>
 #    include <unistd.h>
 #endif
 
@@ -690,6 +692,184 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
     return GGML_STATUS_SUCCESS;
 }
 
+#ifndef _WIN32
+// Opt-in pre-tiled weight cache (enabled only when GGML_HEXAGON_TILED_CACHE=<path> is set)
+struct htp_tiled_disk_cache {
+    static constexpr uint32_t REC_MAGIC = 0x48545031u; // 'HTP1'
+    struct rec_hdr {
+        uint32_t magic;
+        uint32_t type;
+        int64_t  ne[4];
+        uint64_t tiled_bytes;
+        uint64_t raw_hash;
+        uint32_t name_len;
+        uint32_t reserved;
+    };
+    struct entry {
+        uint32_t type;
+        int64_t  ne[4];
+        uint64_t tiled_bytes;
+        uint64_t raw_hash;
+        uint64_t data_off;
+    };
+
+    std::mutex mtx;
+    int        fd      = -1;
+    uint64_t   write_pos = 0;
+    bool       enabled = false;
+    bool       inited  = false;
+    std::unordered_map<std::string, entry> index;
+
+    static uint64_t hash_raw_ends(const void * data, size_t size) {
+        const uint8_t * b = (const uint8_t *) data;
+        uint64_t h = 14695981039346656037ull ^ (uint64_t) size;
+        const size_t n1 = std::min<size_t>(size, 4096u);
+        for (size_t i = 0; i < n1; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+        if (size > 4096u) {
+            const size_t off = size - 4096u;
+            for (size_t i = 0; i < 4096u; ++i) { h ^= b[off + i]; h *= 1099511628211ull; }
+        }
+        return h;
+    }
+
+    static bool pread_all(int f, void * dst, size_t n, uint64_t off) {
+        uint8_t * p = (uint8_t *) dst;
+        size_t done = 0;
+        while (done < n) {
+            ssize_t r = pread(f, p + done, n - done, (off_t) (off + done));
+            if (r <= 0) return false;
+            done += (size_t) r;
+        }
+        return true;
+    }
+
+    static bool pwrite_all(int f, const void * src, size_t n, uint64_t off) {
+        const uint8_t * p = (const uint8_t *) src;
+        size_t done = 0;
+        while (done < n) {
+            ssize_t w = pwrite(f, p + done, n - done, (off_t) (off + done));
+            if (w <= 0) return false;
+            done += (size_t) w;
+        }
+        return true;
+    }
+
+    void init_once() {
+        if (inited) return;
+        inited = true;
+        const char * path = getenv("GGML_HEXAGON_TILED_CACHE");
+        if (!path || !path[0]) return;
+
+        fd = open(path, O_RDWR | O_CREAT, 0644);
+        if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL); }
+        if (fd < 0) {
+            GGML_LOG_WARN("ggml-hex: failed to open tiled cache '%s'\n", path);
+            return;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            close(fd); fd = -1; return;
+        }
+        const uint64_t fsize = (uint64_t) st.st_size;
+        uint64_t pos = 0;
+        while (pos + sizeof(rec_hdr) <= fsize) {
+            rec_hdr h;
+            if (!pread_all(fd, &h, sizeof(h), pos) || h.magic != REC_MAGIC || h.name_len == 0 || h.name_len > 256) {
+                break;
+            }
+            const uint64_t name_off = pos + sizeof(h);
+            const uint64_t data_off = (name_off + h.name_len + 4095ull) & ~4095ull;
+            if (data_off + h.tiled_bytes > fsize) {
+                break;
+            }
+            std::string name(h.name_len, '\0');
+            if (!pread_all(fd, &name[0], h.name_len, name_off)) {
+                break;
+            }
+            entry e;
+            e.type = h.type;
+            memcpy(e.ne, h.ne, sizeof(e.ne));
+            e.tiled_bytes = h.tiled_bytes;
+            e.raw_hash    = h.raw_hash;
+            e.data_off    = data_off;
+            index[std::move(name)] = e;
+            pos = (data_off + h.tiled_bytes + 4095ull) & ~4095ull;
+        }
+        write_pos = pos;
+        enabled   = true;
+        GGML_LOG_INFO("ggml-hex: tiled weight cache '%s' enabled (%zu cached tensors)\n", path, index.size());
+    }
+
+    bool try_read(const ggml_tensor * t, const void * raw_data, size_t raw_size, size_t tiled_bytes) {
+        std::lock_guard<std::mutex> lk(mtx);
+        init_once();
+        if (!enabled || fd < 0) return false;
+        auto it = index.find(t->name);
+        if (it == index.end()) return false;
+        const entry & e = it->second;
+        if (e.type != (uint32_t) t->type || e.tiled_bytes != tiled_bytes ||
+            e.ne[0] != t->ne[0] || e.ne[1] != t->ne[1] || e.ne[2] != t->ne[2] || e.ne[3] != t->ne[3]) {
+            return false;
+        }
+        if (e.raw_hash != hash_raw_ends(raw_data, raw_size)) return false;
+        return pread_all(fd, t->data, tiled_bytes, e.data_off);
+    }
+
+    void write_entry(const ggml_tensor * t, const void * raw_data, size_t raw_size, size_t tiled_bytes) {
+        std::lock_guard<std::mutex> lk(mtx);
+        init_once();
+        if (!enabled || fd < 0) return;
+        const size_t nlen = strlen(t->name);
+        if (nlen == 0 || nlen > 256) return;
+        rec_hdr h = {};
+        h.magic       = REC_MAGIC;
+        h.type        = (uint32_t) t->type;
+        h.ne[0] = t->ne[0]; h.ne[1] = t->ne[1]; h.ne[2] = t->ne[2]; h.ne[3] = t->ne[3];
+        h.tiled_bytes = tiled_bytes;
+        h.raw_hash    = hash_raw_ends(raw_data, raw_size);
+        h.name_len    = (uint32_t) nlen;
+        const uint64_t pos      = (write_pos + 4095ull) & ~4095ull;
+        const uint64_t name_off = pos + sizeof(h);
+        const uint64_t data_off = (name_off + nlen + 4095ull) & ~4095ull;
+        if (!pwrite_all(fd, &h, sizeof(h), pos)) return;
+        if (!pwrite_all(fd, t->name, nlen, name_off)) return;
+        if (!pwrite_all(fd, t->data, tiled_bytes, data_off)) return;
+        entry e;
+        e.type = h.type;
+        memcpy(e.ne, h.ne, sizeof(e.ne));
+        e.tiled_bytes = tiled_bytes;
+        e.raw_hash    = h.raw_hash;
+        e.data_off    = data_off;
+        index[t->name] = e;
+        write_pos = (data_off + tiled_bytes + 4095ull) & ~4095ull;
+    }
+
+    ~htp_tiled_disk_cache() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+static htp_tiled_disk_cache & get_tiled_disk_cache() {
+    static htp_tiled_disk_cache cache;
+    return cache;
+}
+#endif
+
+static inline bool htp_can_repack_on_load(const struct ggml_tensor * t) {
+    if (!htp_is_tiled_weight_tensor(t)) {
+        return false;
+    }
+    if (strstr(t->name, "embd") != nullptr ||
+        strstr(t->name, "conv") != nullptr ||
+        strstr(t->name, "norm") != nullptr ||
+        strstr(t->name, "bias") != nullptr ||
+        strstr(t->name, "_rot") != nullptr) {
+        return false;
+    }
+    return htp_is_quantized_weight_type(t->type) ||
+           t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
+}
+
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                    ggml_tensor *         tensor,
                                                    const void *          data,
@@ -698,9 +878,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
-    sess->flush_sync();
+    const bool is_weights = (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!is_weights || sess->batch_rsp_seq.load(std::memory_order_acquire) < sess->batch_req_seq.load(std::memory_order_acquire)) {
+        sess->flush_sync();
+    }
 
-    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+    if (is_weights) {
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
     }
 
@@ -709,6 +892,25 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     if (htp_tensor_is_stored_f16(tensor)) {
         htp_pack_tensor_lowered_f16(tensor, data, offset, size);
+        return;
+    }
+
+    // Direct load-time repacking straight from mmap -> rpcmem (eliminates double 10+ GB memcpy + warmup vector spike)
+    if (is_weights && opt_rt_repack != 0 && offset == 0 && size == ggml_nbytes(tensor) && htp_can_repack_on_load(tensor)) {
+        const int64_t ne0_pad = hex_round_up(tensor->ne[0], 32);
+        const int64_t ne1_pad = hex_round_up(tensor->ne[1], 32);
+        const size_t  tiled_bytes = htp_tiled_row_size(tensor->type, ne0_pad) * (size_t) ne1_pad * (size_t) tensor->ne[2] * (size_t) tensor->ne[3];
+#ifndef _WIN32
+        if (get_tiled_disk_cache().try_read(tensor, data, size, tiled_bytes)) {
+            ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+            return;
+        }
+#endif
+        htp_repack_tensor_tiled(tensor, data, size);
+        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+#ifndef _WIN32
+        get_tiled_disk_cache().write_entry(tensor, data, size, tiled_bytes);
+#endif
         return;
     }
 

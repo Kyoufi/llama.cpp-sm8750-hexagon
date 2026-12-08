@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
@@ -1864,7 +1867,8 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
-    for (struct ggml_tensor * cur : tensors) {
+    for (size_t ti_idx = 0; ti_idx < tensors.size(); ++ti_idx) {
+        struct ggml_tensor * cur = tensors[ti_idx];
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
@@ -1915,6 +1919,24 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
+#ifndef _WIN32
+                // Pipeline async readahead for the next 2 tensors while current tensor repacks on 8 cores
+                for (size_t la = 1; la <= 2 && ti_idx + la < tensors.size(); ++la) {
+                    struct ggml_tensor * nxt = tensors[ti_idx + la];
+                    if (nxt->data && !lazy.has(nxt)) {
+                        const auto * nw = get_weight(ggml_get_name(nxt));
+                        if (nw && nw->idx < mappings.size()) {
+                            const size_t nsz = ggml_nbytes(nxt);
+                            if (nsz >= 256 * 1024) {
+                                uint8_t * ndata = (uint8_t *) mappings.at(nw->idx)->addr() + nw->offs;
+                                const uintptr_t p0 = (uintptr_t) ndata & ~(uintptr_t) 4095u;
+                                const size_t    pl = nsz + ((uintptr_t) ndata - p0);
+                                madvise((void *) p0, pl, MADV_WILLNEED);
+                            }
+                        }
+                    }
+                }
+#endif
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
         } else {

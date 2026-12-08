@@ -426,6 +426,8 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+    server_slot_stats stats_prev;
+    std::deque<json>  recent_tasks;
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -464,6 +466,26 @@ struct server_slot {
         task.reset();
 
         // note: callback_on_reset() must have run before this, see release()
+        if (task_prev && (stats.n_prompt_processed > 0 || stats.n_gen > 0)) {
+            stats_prev = stats;
+            recent_tasks.push_back({
+                {"id_task",              task_prev->id},
+                {"n_prompt_tokens",      (int32_t) std::max<size_t>(prompt.tokens.size(), (size_t) (stats.n_prompt_cached + stats.n_prompt_processed))},
+                {"n_prompt_processed",   stats.n_prompt_processed},
+                {"n_prompt_cached",      stats.n_prompt_cached},
+                {"n_decoded",            stats.n_gen},
+                {"prompt_ms",            stats.t_prompt_ms()},
+                {"prompt_per_second",    stats.n_prompt_tps()},
+                {"gen_ms",               stats.t_gen_ms()},
+                {"predicted_per_second", stats.n_gen_tps()},
+                {"draft_n",              stats.n_draft_tokens},
+                {"draft_n_accepted",     stats.n_draft_accepted},
+                {"draft_verif_steps",    stats.n_draft_verif_steps},
+            });
+            if (recent_tasks.size() > 100) {
+                recent_tasks.pop_front();
+            }
+        }
         stats = {};
         n_accepted_per_pos.clear();
 
@@ -851,28 +873,37 @@ struct server_slot {
 
         const auto & ptask = task ? task : task_prev;
 
+        if (!recent_tasks.empty()) {
+            json arr = json::array();
+            for (const auto & item : recent_tasks) {
+                arr.push_back(item);
+            }
+            res["recent_tasks"] = std::move(arr);
+        }
+
         if (ptask) {
+            const auto & pstats = (task != nullptr) ? stats : stats_prev;
             res["id_task"] = ptask->id;
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
-            res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
-            res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
+            res["n_prompt_tokens_processed"] = pstats.n_prompt_processed;
+            res["n_prompt_tokens_cache"]     = pstats.n_prompt_cached;
             res["params"] = ptask->params.to_json(only_metrics);
             res["next_token"] = json::array({
                 {
                     {"has_next_token", has_next_token},
                     {"has_new_line",   has_new_line},
                     {"n_remain",       n_remaining()},
-                    {"n_decoded",      stats.n_gen},
+                    {"n_decoded",      pstats.n_gen},
                 }
             });
             res["timings"] = {
-                {"prompt_ms",            stats.t_prompt_ms()},
-                {"prompt_per_second",    stats.n_prompt_tps()},
-                {"gen_ms",               stats.t_gen_ms()},
-                {"predicted_per_second", stats.n_gen_tps()},
-                {"draft_n",              stats.n_draft_tokens},
-                {"draft_n_accepted",     stats.n_draft_accepted},
-                {"draft_verif_steps",    stats.n_draft_verif_steps},
+                {"prompt_ms",            pstats.t_prompt_ms()},
+                {"prompt_per_second",    pstats.n_prompt_tps()},
+                {"gen_ms",               pstats.t_gen_ms()},
+                {"predicted_per_second", pstats.n_gen_tps()},
+                {"draft_n",              pstats.n_draft_tokens},
+                {"draft_n_accepted",     pstats.n_draft_accepted},
+                {"draft_verif_steps",    pstats.n_draft_verif_steps},
             };
 
             if (!only_metrics) {

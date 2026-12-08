@@ -4,6 +4,7 @@ BIN="${BIN:-$HOME/llama.cpp/build-hex/bin}"
 MODEL="${MODEL:-$HOME/models/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf}"
 MMPROJ="${MMPROJ:-$HOME/models/Qwen4-35B-A3B-mmproj-F16.gguf}"
 MMPROJ_ON_DEMAND="${MMPROJ_ON_DEMAND:-0}"
+MOE_IDLE_SEC="${MOE_IDLE_SEC:--1}"
 CTX="${CTX:-65536}"
 PORT="${PORT:-5001}"
 SPEC_MAX="${SPEC_MAX:-1}"
@@ -26,6 +27,9 @@ if [ -n "$MMPROJ" ] && [ "$MMPROJ" != "none" ] && [ -f "$MMPROJ" ]; then
   if [ "$MMPROJ_ON_DEMAND" != "0" ]; then
     EXTRA_ARGS+=(--mmproj-on-demand)
   fi
+fi
+if [ "$MOE_IDLE_SEC" -ge 0 ]; then
+  EXTRA_ARGS+=(--moe-idle-seconds "$MOE_IDLE_SEC")
 fi
 if [ "$SPEC_MAX" -gt 0 ]; then
   EXTRA_ARGS+=(--spec-type draft-mtp --spec-draft-n-max "$SPEC_MAX" --spec-draft-sampling "$SPEC_SAMPLING")

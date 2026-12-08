@@ -689,6 +689,7 @@ struct common_params {
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+    int moe_idle_seconds   = -1;   // if >=0, evict HTP MoE expert slabs after this many seconds idle (keeps dense weights & KV hot)
 
     std::vector<std::string> api_keys;
 

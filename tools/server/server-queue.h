@@ -45,6 +45,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(int64_t)>              callback_idle_tick;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -130,6 +131,10 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    void on_idle_tick(std::function<void(int64_t)> callback) {
+        callback_idle_tick = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

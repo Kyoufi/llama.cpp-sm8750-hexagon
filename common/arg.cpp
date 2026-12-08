@@ -3908,6 +3908,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--moe-idle-seconds"}, "SECONDS",
+        string_format("number of seconds of idleness after which HTP MoE expert weights are evicted from NPU RAM while keeping dense weights and KV cache hot (default: %d; -1 = disabled)", params.moe_idle_seconds),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("invalid value: cannot be less than -1");
+            }
+            params.moe_idle_seconds = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MOE_IDLE_SECONDS"));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

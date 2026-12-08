@@ -667,8 +667,52 @@ inline ggml_tensor ggml_hexagon_session::make_fence_tensor(const volatile void *
     return t;
 }
 
+static inline bool htp_is_moe_expert_tensor(const struct ggml_tensor * t) {
+    if (!t || t->ne[2] <= 1 || strstr(t->name, "_exps") == nullptr) {
+        return false;
+    }
+    return htp_is_tiled_weight_tensor(t) &&
+           (htp_is_quantized_weight_type(t->type) || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
+}
+
+struct htp_moe_tensor_rec {
+    ggml_tensor * tensor      = nullptr;
+    size_t        slab_offset = 0;
+    const void *  src_mmap    = nullptr;
+    size_t        src_size    = 0;
+};
+
+struct htp_moe_slab_rec {
+    ggml_hexagon_shared_buffer *    sbuf     = nullptr;
+    size_t                          req_size = 0;
+    std::vector<htp_moe_tensor_rec> tensors;
+    bool                            evicted  = false;
+};
+
+static std::mutex                    g_moe_mtx;
+static std::vector<htp_moe_slab_rec> g_moe_slabs;
+static std::unordered_map<ggml_tensor *, std::pair<size_t, size_t>> g_moe_tensor_idx;
+
+static void htp_moe_rebuild_index_locked() {
+    g_moe_tensor_idx.clear();
+    for (size_t si = 0; si < g_moe_slabs.size(); ++si) {
+        for (size_t ti = 0; ti < g_moe_slabs[si].tensors.size(); ++ti) {
+            g_moe_tensor_idx[g_moe_slabs[si].tensors[ti].tensor] = { si, ti };
+        }
+    }
+}
+
 static void ggml_backend_hexagon_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
+    {
+        std::lock_guard<std::mutex> lk(g_moe_mtx);
+        auto it = std::remove_if(g_moe_slabs.begin(), g_moe_slabs.end(),
+                                 [sbuf](const htp_moe_slab_rec & r) { return r.sbuf == sbuf; });
+        if (it != g_moe_slabs.end()) {
+            g_moe_slabs.erase(it, g_moe_slabs.end());
+            htp_moe_rebuild_index_locked();
+        }
+    }
     sbuf->sess->buffers.erase(sbuf);
     sbuf->sess->unclone_buffer(sbuf);
     delete sbuf;
@@ -742,7 +786,15 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 #endif
         htp_repack_tensor_tiled(tensor, data, size);
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
-
+        if (htp_is_moe_expert_tensor(tensor)) {
+            std::lock_guard<std::mutex> lk(g_moe_mtx);
+            auto it = g_moe_tensor_idx.find(tensor);
+            if (it != g_moe_tensor_idx.end()) {
+                auto & rec = g_moe_slabs[it->second.first].tensors[it->second.second];
+                rec.src_mmap = data;
+                rec.src_size = size;
+            }
+        }
         return;
     }
 
@@ -1085,11 +1137,13 @@ struct ggml_backend_hexagon_alloc_unit {
     size_t size;
     int    first;
     int    last;
+    bool   is_moe = false;
 };
 
 struct ggml_backend_hexagon_alloc_buffer_n_plan_item {
     size_t size;
     std::vector<ggml_backend_hexagon_alloc_unit> units;
+    bool   is_moe = false;
 };
 
 using ggml_backend_hexagon_alloc_buffer_n_plan_t = std::vector<ggml_backend_hexagon_alloc_buffer_n_plan_item>;
@@ -1141,7 +1195,8 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
         int unit_last  = i + 1;
 
         int kind = -1, layer = -1;
-        const bool has_layer = ggml_hexagon_tensor_layer(t, kind, layer);
+        const bool has_layer   = ggml_hexagon_tensor_layer(t, kind, layer);
+        const bool unit_is_moe = htp_is_moe_expert_tensor(t);
 
         while (has_layer && unit_last < n_tensors) {
             struct ggml_tensor * next = tensors[unit_last];
@@ -1152,7 +1207,8 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
 
             int next_kind = -1, next_layer = -1;
             if (!ggml_hexagon_tensor_layer(next, next_kind, next_layer) ||
-                next_kind != kind || next_layer != layer) {
+                next_kind != kind || next_layer != layer ||
+                htp_is_moe_expert_tensor(next) != unit_is_moe) {
                 break;
             }
 
@@ -1165,7 +1221,7 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
             unit_last++;
         }
 
-        units.push_back({ unit_size, unit_first, unit_last });
+        units.push_back({ unit_size, unit_first, unit_last, unit_is_moe });
         i = unit_last;
     }
 
@@ -1175,7 +1231,7 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
         }
         bool placed = false;
         for (auto & item : plan) {
-            if (item.size + unit.size <= max_size) {
+            if (item.is_moe == unit.is_moe && item.size + unit.size <= max_size) {
                 item.size += unit.size;
                 item.units.push_back(unit);
                 placed = true;
@@ -1183,7 +1239,7 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
             }
         }
         if (!placed) {
-            plan.push_back({ unit.size, { unit } });
+            plan.push_back({ unit.size, { unit }, unit.is_moe });
         }
     }
 
@@ -1265,6 +1321,27 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer_n(
                 if (b) ggml_backend_buffer_free(b);
             }
             return NULL;
+        }
+
+        if (item.is_moe) {
+            auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
+            uint8_t * base = sbuf->base();
+            htp_moe_slab_rec rec;
+            rec.sbuf     = sbuf;
+            rec.req_size = item.size;
+            for (const auto & unit : item.units) {
+                for (int j = unit.first; j < unit.last; j++) {
+                    ggml_tensor * t = tensors[j];
+                    if (t->data != NULL && t->view_src == NULL && htp_is_moe_expert_tensor(t)) {
+                        rec.tensors.push_back({ t, (size_t) ((uint8_t *) t->data - base), nullptr, 0 });
+                    }
+                }
+            }
+            if (!rec.tensors.empty()) {
+                std::lock_guard<std::mutex> lk(g_moe_mtx);
+                g_moe_slabs.push_back(std::move(rec));
+                htp_moe_rebuild_index_locked();
+            }
         }
     }
 
@@ -3585,6 +3662,134 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
     return &dev_ctx->buffer_type;
 }
 
+static size_t ggml_hexagon_moe_evict(void) {
+    std::lock_guard<std::mutex> lk(g_moe_mtx);
+    size_t freed_bytes = 0;
+    std::unordered_set<ggml_hexagon_session *> flushed;
+    for (auto & slab : g_moe_slabs) {
+        if (slab.evicted || !slab.sbuf || slab.tensors.empty()) {
+            continue;
+        }
+        bool all_have_src = true;
+        for (const auto & tr : slab.tensors) {
+            if (!tr.src_mmap || tr.src_size == 0) {
+                all_have_src = false;
+                break;
+            }
+        }
+        if (!all_have_src) {
+            continue;
+        }
+        auto * sess = slab.sbuf->sess;
+        if (flushed.insert(sess).second) {
+            sess->flush_sync();
+            for (size_t c = 0; c < ggml_hexagon_session::GRAPH_CACHE_SIZE; ++c) {
+                sess->graph_cache[c].uid = 0;
+                sess->graph_cache[c].nodes.clear();
+            }
+        }
+        const size_t sz = slab.sbuf->size();
+        sess->buffers.erase(slab.sbuf);
+        sess->unclone_buffer(slab.sbuf);
+        slab.sbuf->free();
+        for (auto & tr : slab.tensors) {
+            tr.tensor->data = nullptr;
+        }
+        slab.evicted = true;
+        freed_bytes += sz;
+    }
+    return freed_bytes;
+}
+
+static size_t ggml_hexagon_moe_restore(void) {
+    std::lock_guard<std::mutex> lk(g_moe_mtx);
+    std::vector<size_t> to_restore;
+    for (size_t i = 0; i < g_moe_slabs.size(); ++i) {
+        if (g_moe_slabs[i].evicted && g_moe_slabs[i].sbuf) {
+            to_restore.push_back(i);
+        }
+    }
+    if (to_restore.empty()) {
+        return 0;
+    }
+
+    std::vector<std::shared_ptr<ggml_hexagon_rpcmem_block>> new_blocks(to_restore.size());
+    std::atomic<bool> alloc_ok{true};
+    const size_t n_workers = std::min<size_t>(4, to_restore.size());
+    std::atomic<size_t> next_k{0};
+    std::vector<std::thread> workers;
+    workers.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+            for (;;) {
+                const size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                if (k >= to_restore.size()) break;
+                const auto & slab = g_moe_slabs[to_restore[k]];
+                size_t guard_offset = (slab.req_size + 4095) & ~4095;
+                size_t total_size   = guard_offset + 4096;
+                if (!slab.sbuf->pinned && opt_dma64) {
+                    constexpr size_t extended_align = 2 * 1024 * 1024;
+                    total_size = (total_size + extended_align - 1) & ~(extended_align - 1);
+                }
+                try {
+                    new_blocks[k] = std::make_shared<ggml_hexagon_rpcmem_block>(total_size);
+                } catch (...) {
+                    alloc_ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto & th : workers) th.join();
+
+    if (!alloc_ok.load()) {
+        GGML_LOG_ERROR("ggml-hex: failed to reallocate MoE expert DMA-BUF slabs on wake\n");
+        return 0;
+    }
+
+    std::vector<const htp_moe_tensor_rec *> all_tensors;
+    std::unordered_set<ggml_hexagon_session *> cleared;
+    size_t restored_bytes = 0;
+    for (size_t k = 0; k < to_restore.size(); ++k) {
+        auto & slab = g_moe_slabs[to_restore[k]];
+        slab.sbuf->mem    = std::move(new_blocks[k]);
+        slab.sbuf->mapped = false;
+        uint8_t * base    = slab.sbuf->base();
+        for (auto & tr : slab.tensors) {
+            tr.tensor->data = base + tr.slab_offset;
+            all_tensors.push_back(&tr);
+        }
+        auto * sess = slab.sbuf->sess;
+        if (cleared.insert(sess).second) {
+            for (size_t c = 0; c < ggml_hexagon_session::GRAPH_CACHE_SIZE; ++c) {
+                sess->graph_cache[c].uid = 0;
+                sess->graph_cache[c].nodes.clear();
+            }
+        }
+        restored_bytes += slab.sbuf->size();
+    }
+
+    for (size_t i = 0; i < all_tensors.size(); ++i) {
+#ifndef _WIN32
+        for (size_t la = 1; la <= 2 && i + la < all_tensors.size(); ++la) {
+            const auto * nxt = all_tensors[i + la];
+            if (nxt->src_size >= 256 * 1024) {
+                const uintptr_t p0 = (uintptr_t) nxt->src_mmap & ~(uintptr_t) 4095u;
+                const size_t    pl = nxt->src_size + ((uintptr_t) nxt->src_mmap - p0);
+                madvise((void *) p0, pl, MADV_WILLNEED);
+            }
+        }
+#endif
+        const auto * tr = all_tensors[i];
+        htp_repack_tensor_tiled(tr->tensor, tr->src_mmap, tr->src_size);
+        ggml_hexagon_tensor_set_flags(tr->tensor, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+    }
+
+    for (size_t k = 0; k < to_restore.size(); ++k) {
+        g_moe_slabs[to_restore[k]].evicted = false;
+    }
+    return restored_bytes;
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
@@ -3598,6 +3803,12 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_hexagon_moe_evict") == 0) {
+        return (void *) ggml_hexagon_moe_evict;
+    }
+    if (strcmp(name, "ggml_hexagon_moe_restore") == 0) {
+        return (void *) ggml_hexagon_moe_restore;
     }
     return NULL;
 }

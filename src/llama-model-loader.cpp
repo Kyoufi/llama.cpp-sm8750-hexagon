@@ -1938,6 +1938,12 @@ bool llama_model_loader::load_all_data(
                 }
 #endif
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // Keep read-only mmap range alive for MoE expert tensors so HTP --moe-idle-seconds can restore them on demand
+                if (cur->ne[2] > 1 && strstr(cur->name, "_exps") != nullptr) {
+                    auto & mmap_used = mmaps_used[weight->idx];
+                    mmap_used.first  = std::min(mmap_used.first,  weight->offs);
+                    mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);

@@ -1098,6 +1098,63 @@ public:
 
     mtmd_context * mctx = nullptr;
     mtmd_helper_cap mtmd_cap = {};
+
+    // opt-in on-demand mmproj (--mmproj-on-demand, disabled by default)
+    bool                mmproj_on_demand = false;
+    std::string         mmproj_path_saved;
+    std::string         mmproj_media_marker_saved;
+    mtmd_context_params mmproj_params_saved = mtmd_context_params_default();
+    std::mutex          mctx_mtx;
+    std::atomic<int>    mctx_inflight_tok{0};
+
+    mtmd_context * ensure_mctx_loaded() {
+        std::lock_guard<std::mutex> lk(mctx_mtx);
+        if (mctx != nullptr) {
+            return mctx;
+        }
+        if (!mmproj_on_demand || mmproj_path_saved.empty()) {
+            return nullptr;
+        }
+        const int64_t t0 = ggml_time_us();
+        mtmd_context_params mp = mmproj_params_saved;
+        mp.media_marker        = mmproj_media_marker_saved.c_str();
+        mp.progress_callback   = nullptr;
+        mp.progress_callback_user_data = nullptr;
+        mctx = mtmd_init_from_file(mmproj_path_saved.c_str(), model_tgt, mp);
+        if (mctx == nullptr) {
+            SRV_ERR("on-demand failed to load multimodal model '%s'\n", mmproj_path_saved.c_str());
+            return nullptr;
+        }
+        for (auto & s : slots) {
+            s.mctx = mctx;
+        }
+        SRV_INF("on-demand loaded multimodal model '%s' in %.1f ms\n",
+                mmproj_path_saved.c_str(), (ggml_time_us() - t0) / 1000.0);
+        return mctx;
+    }
+
+    void maybe_unload_mctx_on_demand() {
+        if (!mmproj_on_demand) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mctx_mtx);
+        if (mctx == nullptr || mctx_inflight_tok.load(std::memory_order_acquire) > 0) {
+            return;
+        }
+        for (const auto & s : slots) {
+            if (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT ||
+                s.state == SLOT_STATE_DONE_PROMPT || s.state == SLOT_STATE_WAIT_OTHER) {
+                return;
+            }
+        }
+        for (auto & s : slots) {
+            s.mbatch.reset();
+            s.mctx = nullptr;
+        }
+        mtmd_free(mctx);
+        mctx = nullptr;
+        SRV_INF("on-demand unloaded multimodal model '%s'\n", mmproj_path_saved.c_str());
+    }
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
@@ -1462,12 +1519,22 @@ private:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
-                return false;
+            mmproj_on_demand = params_base.mmproj_on_demand;
+            if (mmproj_on_demand) {
+                mmproj_path_saved         = mmproj_path;
+                mmproj_media_marker_saved = media_marker;
+                mmproj_params_saved       = mparams;
+                mmproj_params_saved.progress_callback           = nullptr;
+                mmproj_params_saved.progress_callback_user_data = nullptr;
+                SRV_INF("multimodal model configured on-demand (deferred until media request): '%s'\n", mmproj_path.c_str());
+            } else {
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -1486,6 +1553,11 @@ private:
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
+        if (mmproj_on_demand && mctx == nullptr && !mmproj_path_saved.empty()) {
+            const auto mcaps = mtmd_get_cap_from_file(mmproj_path_saved.c_str());
+            mtmd_cap.vision = mcaps.inp_vision;
+            mtmd_cap.audio  = mcaps.inp_audio;
+        }
         // the helper only knows about the built-in video decoder
         mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
 
@@ -1605,7 +1677,7 @@ private:
             slot.n_ctx   = n_ctx_slot();
 
             slot.mctx                   = mctx;
-            slot.prompt.tokens.has_mtmd = mctx != nullptr;
+            slot.prompt.tokens.has_mtmd = (mctx != nullptr || mmproj_on_demand);
 
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
@@ -3760,6 +3832,7 @@ private:
                     slot.tts.h_state_prompt.assign(h_embd, h_embd + llama_model_n_embd(model_tgt));
                     slot.tts.h_state = slot.tts.h_state_prompt.data();
                     slot.state = SLOT_STATE_GENERATING;
+                    maybe_unload_mctx_on_demand();
                 }
                 return;
             }
@@ -4439,6 +4512,7 @@ private:
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                        if (mmproj_on_demand && slot.mctx == nullptr) { ensure_mctx_loaded(); }
                         if (!add_prompt_mixed(slot)) {
                             return;
                         }
@@ -4459,6 +4533,9 @@ private:
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
+                        if (mmproj_on_demand && slot.mctx == nullptr) {
+                            ensure_mctx_loaded();
+                        }
                         metrics_pre_decode();
 
                         // encode on the worker thread, so we can still handle metrics tasks
@@ -5257,7 +5334,7 @@ server_context_meta server_context::get_meta() const {
         /* model_tags              */ impl->model_tags,
         /* model_path              */ impl->params_base.model.path,
         /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
-        /* has_mtmd                */ impl->mctx != nullptr,
+        /* has_mtmd                */ (impl->mctx != nullptr || impl->mmproj_on_demand),
         /* has_inp_image           */ impl->chat_params.allow_image,
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
@@ -5377,15 +5454,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (ctx_server.mctx != nullptr && chat_session.has_template()) {
+        mtmd_context * active_mctx = ctx_server.mctx;
+        struct mctx_tok_guard {
+            std::atomic<int> * cnt = nullptr;
+            ~mctx_tok_guard() { if (cnt) cnt->fetch_sub(1, std::memory_order_release); }
+        } tok_guard;
+        if (ctx_server.mmproj_on_demand && !files.empty()) {
+            ctx_server.mctx_inflight_tok.fetch_add(1, std::memory_order_acquire);
+            tok_guard.cnt = &ctx_server.mctx_inflight_tok;
+            active_mctx   = ctx_server.ensure_mctx_loaded();
+        }
+
+        if (active_mctx != nullptr && chat_session.has_template()) {
             // chat path, only the media markers from the chat template are replaced by files
-            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+            inputs.push_back(process_mtmd_chat_prompt(active_mctx, chat_session, files, ctx_server.init_opt));
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && active_mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            inputs.push_back(process_mtmd_prompt(active_mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
             // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            inputs = tokenize_input_prompts(ctx_server.vocab, active_mctx, prompt, true, true, ctx_server.init_opt);
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks

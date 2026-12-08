@@ -2593,6 +2593,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        {"--no-mmproj-on-demand"},
+        string_format("load multimodal projector only on media requests and unload after encoding (default: %s)", params.mmproj_on_demand ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_on_demand = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"

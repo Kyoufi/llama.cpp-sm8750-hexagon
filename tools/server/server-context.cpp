@@ -1691,6 +1691,7 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);
+                maybe_unload_mctx_on_demand();
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -3832,7 +3833,6 @@ private:
                     slot.tts.h_state_prompt.assign(h_embd, h_embd + llama_model_n_embd(model_tgt));
                     slot.tts.h_state = slot.tts.h_state_prompt.data();
                     slot.state = SLOT_STATE_GENERATING;
-                    maybe_unload_mctx_on_demand();
                 }
                 return;
             }
@@ -4949,6 +4949,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                maybe_unload_mctx_on_demand();
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());

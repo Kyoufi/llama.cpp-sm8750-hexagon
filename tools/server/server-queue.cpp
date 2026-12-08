@@ -355,6 +355,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
                 break; // process new tasks
             } else {
+                if (callback_idle_tick && n_inflight == 0) {
+                    const int64_t idle_ms = ggml_time_ms() - time_last_task;
+                    lock.unlock();
+                    callback_idle_tick(idle_ms);
+                    lock.lock();
+                    if (!running || !queue_tasks.empty()) {
+                        break;
+                    }
+                }
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
                     return (!queue_tasks.empty() || !running);

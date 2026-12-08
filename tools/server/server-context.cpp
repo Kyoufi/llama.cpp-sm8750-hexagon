@@ -1107,6 +1107,50 @@ public:
     std::mutex          mctx_mtx;
     std::atomic<int>    mctx_inflight_tok{0};
 
+    // opt-in MoE expert idle eviction (--moe-idle-seconds N, default -1 = disabled)
+    bool moe_evicted = false;
+
+    void maybe_evict_moe_on_idle(int64_t idle_ms) {
+        if (params_base.moe_idle_seconds < 0 || moe_evicted || sleeping) {
+            return;
+        }
+        if (idle_ms < (int64_t) params_base.moe_idle_seconds * 1000) {
+            return;
+        }
+        for (const auto & s : slots) {
+            if (s.state != SLOT_STATE_IDLE) {
+                return;
+            }
+        }
+        ggml_backend_reg_t hex_reg = ggml_backend_reg_by_name("HTP");
+        if (!hex_reg) return;
+        using moe_evict_fn = size_t (*)(void);
+        auto fn = (moe_evict_fn) ggml_backend_reg_get_proc_address(hex_reg, "ggml_hexagon_moe_evict");
+        if (!fn) return;
+        const size_t freed = fn();
+        if (freed > 0) {
+            moe_evicted = true;
+            SRV_INF("evicted %.2f GiB of HTP MoE expert weights after %.1f s idle (dense weights & KV cache kept hot)\n",
+                    freed / 1073741824.0, idle_ms / 1000.0);
+        }
+    }
+
+    void ensure_moe_restored() {
+        if (!moe_evicted) {
+            return;
+        }
+        ggml_backend_reg_t hex_reg = ggml_backend_reg_by_name("HTP");
+        if (!hex_reg) return;
+        using moe_restore_fn = size_t (*)(void);
+        auto fn = (moe_restore_fn) ggml_backend_reg_get_proc_address(hex_reg, "ggml_hexagon_moe_restore");
+        if (!fn) return;
+        const int64_t t0 = ggml_time_us();
+        const size_t restored = fn();
+        moe_evicted = false;
+        SRV_INF("restored %.2f GiB of HTP MoE expert weights on demand in %.1f ms\n",
+                restored / 1073741824.0, (ggml_time_us() - t0) / 1000.0);
+    }
+
     mtmd_context * ensure_mctx_loaded() {
         std::lock_guard<std::mutex> lk(mctx_mtx);
         if (mctx != nullptr) {
@@ -1802,6 +1846,9 @@ private:
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
+        });
+        queue_tasks.on_idle_tick([this](int64_t idle_ms) {
+            maybe_evict_moe_on_idle(idle_ms);
         });
 
         metrics.init();
@@ -3667,6 +3714,14 @@ private:
     }
 
     void update_slots() {
+        if (moe_evicted) {
+            for (const auto & s : slots) {
+                if (s.state != SLOT_STATE_IDLE) {
+                    ensure_moe_restored();
+                    break;
+                }
+            }
+        }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();

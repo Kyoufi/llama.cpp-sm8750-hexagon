@@ -366,7 +366,7 @@ void htp_kparams_scan_kv_caches(const struct ggml_cgraph * graph) {
                 const struct ggml_tensor * root = htp_root_tensor(kv);
                 if (root && root->data && htp_is_attn_kv_cache_tensor(root)) {
                     const uint32_t d = (uint32_t) kv->ne[0];
-                    if (d == 128u || d == 256u) {
+                    if (d == 128u || d == 256u || d == 512u) {
                         fa_dims[root->data] = d;
                     }
                 }
@@ -478,8 +478,8 @@ static bool htp_kparams_solve_flash_attn(
     kparams->broadcast_rv2 = init_fastdiv_values(q->ne[2] / v->ne[2]);
     kparams->broadcast_rv3 = init_fastdiv_values(q->ne[3] / v->ne[3]);
 
-    const bool k_int8kv = (k->type == GGML_TYPE_Q8_0 && htp_lookup_kv_int8_dim(k) == DK && (DK == 128 || DK == 256));
-    const bool v_int8kv = (v->type == GGML_TYPE_Q8_0 && htp_lookup_kv_int8_dim(v) == DV && (DV == 128 || DV == 256));
+    const bool k_int8kv = (k->type == GGML_TYPE_Q8_0 && htp_lookup_kv_int8_dim(k) == DK && (DK == 128 || DK == 256 || DK == 512));
+    const bool v_int8kv = (v->type == GGML_TYPE_Q8_0 && htp_lookup_kv_int8_dim(v) == DV && (DV == 128 || DV == 256 || DV == 512));
     if (k_int8kv) { kparams->flags |= HTP_FA_FLAG_K_INT8KV; }
     if (v_int8kv) { kparams->flags |= HTP_FA_FLAG_V_INT8KV; }
 
@@ -504,7 +504,7 @@ static bool htp_kparams_solve_flash_attn(
         const uint32_t DV_pad = hex_round_up(DV, 64);
         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768 &&
-                               !(k_int8kv && DK == 128) && !(v_int8kv && DV == 128));
+                               !k_int8kv && !v_int8kv);
         static const bool force_sage = getenv("GGML_HEXAGON_USE_SAGE") && atoi(getenv("GGML_HEXAGON_USE_SAGE")) != 0;
         const bool use_sage = (!use_w8a8 && force_sage && opt_fa_select == 2 &&
                                k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
@@ -836,7 +836,7 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const int m = is_matmul_id ? ne12 : ne11;
-    if (m <= HTP_MM_HMX_MIN_NROWS && (ne00 % HTP_TENSOR_TILE_N_COLS == 0)) {
+    if (m <= HTP_MM_HMX_MIN_NROWS) {
         return false;
     }
 
@@ -2252,7 +2252,7 @@ static bool htp_kparams_solve_set_rows(
     uint32_t kv_fmt = HTP_SET_ROWS_KV_Q8_0;
     if (dst->type == GGML_TYPE_Q8_0) {
         const uint32_t kv_dim = htp_lookup_kv_int8_dim(dst);
-        if (kv_dim == 256u) {
+        if (kv_dim == 256u || kv_dim == 512u) {
             kv_fmt = HTP_SET_ROWS_KV_INT8_256;
         } else if (kv_dim == 128u) {
             kv_fmt = HTP_SET_ROWS_KV_INT8_128;

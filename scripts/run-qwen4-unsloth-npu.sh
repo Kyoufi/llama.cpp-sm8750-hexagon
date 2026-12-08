@@ -4,7 +4,6 @@ BIN="${BIN:-$HOME/llama.cpp/build-hex/bin}"
 MODEL="${MODEL:-$HOME/models/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf}"
 MMPROJ="${MMPROJ:-$HOME/models/Qwen4-35B-A3B-mmproj-F16.gguf}"
 MMPROJ_ON_DEMAND="${MMPROJ_ON_DEMAND:-0}"
-TILED_CACHE="${TILED_CACHE:-}"
 CTX="${CTX:-65536}"
 PORT="${PORT:-5001}"
 SPEC_MAX="${SPEC_MAX:-1}"
@@ -20,9 +19,6 @@ export GGML_HEXAGON_MM_SELECT=3
 export GGML_HEXAGON_MM_FWHT=0
 export GGML_HEXAGON_W8A8_ONLY="q4_K,q8_0,q6_K"
 export GGML_HEXAGON_FA_SELECT=2
-if [ -n "$TILED_CACHE" ]; then
-  export GGML_HEXAGON_TILED_CACHE="$TILED_CACHE"
-fi
 
 EXTRA_ARGS=()
 if [ -n "$MMPROJ" ] && [ "$MMPROJ" != "none" ] && [ -f "$MMPROJ" ]; then
@@ -42,5 +38,5 @@ exec "$BIN/llama-server" \
   -ot 'per_layer_token_embd\.weight=CPU' \
   -ctk q8_0 -ctv q8_0 \
   -b 3584 -ub 1792 -t 6 -c "$CTX" \
-  -fit off --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM" \
+  --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM" \
   "${EXTRA_ARGS[@]}"

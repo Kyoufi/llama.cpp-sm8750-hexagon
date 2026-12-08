@@ -1,3 +1,7 @@
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
@@ -582,6 +586,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        file_paths.emplace_back(fname);
         contexts.emplace_back(ctx);
 
         // Save tensors data offset of the main file.
@@ -712,6 +717,7 @@ llama_model_loader::llama_model_loader(
             }
 
             files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
+            file_paths.emplace_back(fname_split);
             contexts.emplace_back(std::move(ctx_ptr));
             if (idx < n_backbone) {
                 n_backbone_files = files.size();
@@ -783,6 +789,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(file));
+        file_paths.emplace_back("");
         contexts.emplace_back(ctx);
 
         // Save tensors data offset info of the main file.
@@ -1863,6 +1870,30 @@ bool llama_model_loader::load_all_data(
 
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+    using htp_load_prepacked_fn = bool (*)(struct ggml_tensor *, const void *, int, uint64_t, size_t);
+    struct htp_buf_fds {
+        std::vector<int> fd_buf;
+        explicit htp_buf_fds(size_t n) : fd_buf(n, -1) {}
+        ~htp_buf_fds() {
+#ifndef _WIN32
+            for (int f : fd_buf) if (f >= 0) close(f);
+#endif
+        }
+        void ensure_open(size_t idx, const std::string & path) {
+#ifndef _WIN32
+            if (idx >= fd_buf.size() || path.empty()) return;
+            if (fd_buf[idx] < 0) {
+                fd_buf[idx] = open(path.c_str(), O_RDONLY);
+                if (fd_buf[idx] >= 0) {
+                    posix_fadvise(fd_buf[idx], 0, 0, POSIX_FADV_SEQUENTIAL);
+                }
+            }
+#else
+            (void) idx; (void) path;
+#endif
+        }
+    } htp_fds(files.size());
+
     ggml_backend_buffer_ptr read_buf;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
@@ -1878,6 +1909,34 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (weight->tiled_nbytes > 0) {
+            htp_load_prepacked_fn load_fn = nullptr;
+            if (cur->buffer) {
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(cur->buffer);
+                ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+                if (dev) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    if (reg) {
+                        load_fn = (htp_load_prepacked_fn) ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_load_prepacked_tensor");
+                    }
+                }
+            }
+            if (!load_fn) {
+                throw std::runtime_error(format("tensor '%s' is pre-tiled for Hexagon V79 and requires -dev HTP0", ggml_get_name(cur)));
+            }
+            const void * mmap_src = nullptr;
+            if (use_mmap && weight->idx < mappings.size()) {
+                mmap_src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+            } else {
+                htp_fds.ensure_open(weight->idx, weight->idx < file_paths.size() ? file_paths[weight->idx] : "");
+            }
+            if (!load_fn(cur, mmap_src, htp_fds.fd_buf[weight->idx], (uint64_t) weight->offs, weight->tiled_nbytes)) {
+                throw std::runtime_error(format("failed to load pre-tiled Hexagon V79 tensor '%s'", ggml_get_name(cur)));
+            }
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

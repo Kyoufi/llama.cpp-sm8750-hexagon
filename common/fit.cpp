@@ -987,6 +987,15 @@ enum common_params_fit_status common_fit_params(
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
         ggml_log_level log_level) {
+    if (mparams && mparams->devices) {
+        for (ggml_backend_dev_t * d = mparams->devices; *d != nullptr; ++d) {
+            const char * dname = ggml_backend_dev_name(*d);
+            if (dname && strncmp(dname, "HTP", 3) == 0) {
+                return COMMON_PARAMS_FIT_STATUS_SUCCESS;
+            }
+        }
+    }
+
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {

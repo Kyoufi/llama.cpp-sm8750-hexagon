@@ -108,6 +108,13 @@ struct htp_mm_context {
     uint32_t vtcm_dst_size_per_hvx;
 };
 
+static inline uint32_t hvx_mm_vtcm_tile_stride(int type, uint32_t tile_size, uint32_t padded_size) {
+    if (type == HTP_TYPE_IQ4_NL || type == HTP_TYPE_Q4_0 || type == HTP_TYPE_Q8_0) {
+        return tile_size; // 576B / 1088B -> triggers single contiguous 1D DMA burst!
+    }
+    return padded_size;
+}
+
 static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     htp_matmul_preamble;
 
@@ -135,7 +142,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const dma_addr_t src0_row = src0->data;
 
     const uint32_t tile_size = kparams->tile_size;
-    const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+    const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
 
     uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
     uint32_t tile_row_stride = n_k_tiles_w * tile_size;
@@ -273,7 +280,7 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const uint8_t * restrict act_col = (const uint8_t *) act_data;
 
     const uint32_t tile_size = kparams->tile_size;
-    const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+    const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
 
     uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
     uint32_t tile_row_stride = n_k_tiles_w * tile_size;
@@ -377,7 +384,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
         dma_queue * dma_q = th->dma_q;
 
         const uint32_t tile_size = htp_tensor_get_tile_size(src_w->type);
-        const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src_w->type);
+        const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src_w->type, tile_size, htp_tensor_get_tile_padded_size(src_w->type));
         const uint32_t ne00 = src_w->ne[0];
         const uint32_t ne01 = src_w->ne[1];
         const size_t dst_row_size = dst->nb[1];
@@ -901,7 +908,7 @@ static void hvx_mm_4d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     uint8_t * restrict act_data = mmctx->vtcm_act;
 
     const uint32_t tile_size = kparams->tile_size;
-    const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+    const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
 
     const uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
     const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
@@ -1410,7 +1417,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         }
         if (n_active > 0u && max_cne1 <= 8u) {
             const uint32_t tile_size         = kparams->tile_size;
-            const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+            const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
             const uint32_t n_k_tiles_w       = ne00 / htp_tensor_get_tile_k(src0->type);
             const uint32_t tile_row_stride   = n_k_tiles_w * tile_size;
             const uint32_t tile_row_aligned  = n_k_tiles_w * aligned_tile_size;
@@ -1510,7 +1517,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         const float * exp_scale = mmctx->vtcm_scale ? (mmctx->vtcm_scale + (size_t) cur_a * mmctx->scale_exp_stride) : NULL;
 
         const uint32_t tile_size = kparams->tile_size;
-        const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+        const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
         const uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
         const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
 
@@ -1605,7 +1612,7 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const uint8_t * restrict act_col = (const uint8_t *) mmctx->vtcm_act;
 
     const uint32_t tile_size = kparams->tile_size;
-    const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+    const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
     const uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
     const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
     const uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
@@ -1722,7 +1729,7 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
     } wp_info[8];
 
     const uint32_t tile_size = kparams->tile_size;
-    const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+    const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
     uint32_t tiles_per_exp = 0;
     uint32_t n_valid_w = 0;
     for (uint32_t p = 0; p < n_weights && p < 8; ++p) {
@@ -1893,7 +1900,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
         const uint32_t n_ct_w0 = (src0->ne[1] + 31u) / 32u;
         if (n_active > 0u && max_cne1 <= 8u && n_ct_w0 > 0u) {
             const uint32_t tile_size         = kparams->tile_size;
-            const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+            const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
             const uint32_t n_k_tiles_w       = src0->ne[0] / htp_tensor_get_tile_k(src0->type);
             const uint32_t tile_row_stride   = n_k_tiles_w * tile_size;
             const uint32_t tile_row_aligned  = n_k_tiles_w * aligned_tile_size;
@@ -2035,7 +2042,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
             const dma_addr_t src0_row = src_w->data + (dma_addr_t) cur_a * src_w->nb[2];
 
             const uint32_t tile_size = kparams->tile_size;
-            const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+            const uint32_t aligned_tile_size = hvx_mm_vtcm_tile_stride(src0->type, tile_size, kparams->aligned_tile_size);
             const uint32_t n_k_tiles_w = src_w->ne[0] / htp_tensor_get_tile_k(src_w->type);
             const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
 

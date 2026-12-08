@@ -36,6 +36,7 @@
 #else
 #    include <semaphore.h>
 #    include <fcntl.h>
+#    include <sys/mman.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
 #endif
@@ -904,6 +905,13 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         if (get_tiled_disk_cache().try_read(tensor, data, size, tiled_bytes)) {
             ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
             return;
+        }
+#endif
+#ifndef _WIN32
+        if (size >= 256 * 1024) {
+            const uintptr_t p0  = (uintptr_t) data & ~(uintptr_t) 4095u;
+            const size_t    len = size + ((uintptr_t) data - p0);
+            madvise((void *) p0, len, MADV_WILLNEED);
         }
 #endif
         htp_repack_tensor_tiled(tensor, data, size);

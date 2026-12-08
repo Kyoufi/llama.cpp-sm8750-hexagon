@@ -42,5 +42,5 @@ exec "$BIN/llama-server" \
   -ot 'per_layer_token_embd\.weight=CPU' \
   -ctk q8_0 -ctv q8_0 \
   -b 3584 -ub 1792 -t 6 -c "$CTX" \
-  --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM" \
+  -fit off --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM" \
   "${EXTRA_ARGS[@]}"

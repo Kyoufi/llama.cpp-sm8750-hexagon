@@ -52,6 +52,8 @@ static inline bool htp_kparams_check(Args &&... args) {
 
 struct htp_opnode;
 
+void htp_kparams_scan_kv_caches(const struct ggml_cgraph * graph);
+
 bool htp_kparams_solve(
     const struct ggml_hexagon_session * sess,
     struct htp_opnode & node

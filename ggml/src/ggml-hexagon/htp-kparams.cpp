@@ -1,3 +1,5 @@
+#include <unordered_map>
+#include <unordered_set>
 #define _USE_MATH_DEFINES
 
 #include "htp-kparams.h"
@@ -326,6 +328,67 @@ static bool htp_flash_attn_is_hmx_eligible(
     return S >= s_cross;
 }
 
+static inline const struct ggml_tensor * htp_root_tensor(const struct ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static inline bool htp_is_attn_kv_cache_tensor(const struct ggml_tensor * t) {
+    t = htp_root_tensor(t);
+    if (!t || strncmp(t->name, "cache_", 6) != 0) {
+        return false;
+    }
+    return strncmp(t->name, "cache_idx_", 10) != 0;
+}
+
+static std::unordered_map<const void *, uint32_t> g_kv_int8_dim_map;
+
+void htp_kparams_scan_kv_caches(const struct ggml_cgraph * graph) {
+    if (!graph) {
+        return;
+    }
+    std::unordered_set<const void *> sr_ptrs;
+    std::unordered_map<const void *, uint32_t> fa_dims;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const struct ggml_tensor * n = graph->nodes[i];
+        if (!n) continue;
+        if (n->op == GGML_OP_SET_ROWS) {
+            const struct ggml_tensor * dst = htp_root_tensor(n->src[2] ? n->src[2] : n);
+            if (dst && dst->type == GGML_TYPE_Q8_0 && dst->data && htp_is_attn_kv_cache_tensor(dst)) {
+                sr_ptrs.insert(dst->data);
+            }
+        } else if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+            for (int si = 1; si <= 2; ++si) {
+                const struct ggml_tensor * kv = n->src[si];
+                if (!kv || kv->type != GGML_TYPE_Q8_0) continue;
+                const struct ggml_tensor * root = htp_root_tensor(kv);
+                if (root && root->data && htp_is_attn_kv_cache_tensor(root)) {
+                    const uint32_t d = (uint32_t) kv->ne[0];
+                    if (d == 128u || d == 256u) {
+                        fa_dims[root->data] = d;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto & it : fa_dims) {
+        if (sr_ptrs.count(it.first)) {
+            g_kv_int8_dim_map[it.first] = it.second;
+        }
+    }
+}
+
+static inline uint32_t htp_lookup_kv_int8_dim(const struct ggml_tensor * t) {
+    const struct ggml_tensor * root = htp_root_tensor(t);
+    if (!root || !root->data) {
+        return 0u;
+    }
+    auto it = g_kv_int8_dim_map.find(root->data);
+    return (it != g_kv_int8_dim_map.end()) ? it->second : 0u;
+}
+
 static bool htp_kparams_solve_flash_attn(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -415,6 +478,11 @@ static bool htp_kparams_solve_flash_attn(
     kparams->broadcast_rv2 = init_fastdiv_values(q->ne[2] / v->ne[2]);
     kparams->broadcast_rv3 = init_fastdiv_values(q->ne[3] / v->ne[3]);
 
+    const bool k_int8kv = (k->type == GGML_TYPE_Q8_0 && htp_lookup_kv_int8_dim(k) == DK && (DK == 128 || DK == 256));
+    const bool v_int8kv = (v->type == GGML_TYPE_Q8_0 && htp_lookup_kv_int8_dim(v) == DV && (DV == 128 || DV == 256));
+    if (k_int8kv) { kparams->flags |= HTP_FA_FLAG_K_INT8KV; }
+    if (v_int8kv) { kparams->flags |= HTP_FA_FLAG_V_INT8KV; }
+
     if (mask != nullptr && mask->type == GGML_TYPE_I32 &&
         opt_fa_select >= 2 && htp_session_n_hmx(sess) > 0 && !sinks &&
         (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) &&
@@ -435,7 +503,8 @@ static bool htp_kparams_solve_flash_attn(
         const uint32_t DK_pad = hex_round_up(DK, 64);
         const uint32_t DV_pad = hex_round_up(DV, 64);
         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
-                               DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
+                               DK % 32 == 0 && DV % 32 == 0 && DK <= 768 &&
+                               !(k_int8kv && DK == 128) && !(v_int8kv && DV == 128));
         static const bool force_sage = getenv("GGML_HEXAGON_USE_SAGE") && atoi(getenv("GGML_HEXAGON_USE_SAGE")) != 0;
         const bool use_sage = (!use_w8a8 && force_sage && opt_fa_select == 2 &&
                                k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
@@ -812,7 +881,7 @@ static inline bool htp_mm_use_fwht(int wtype, const struct ggml_tensor * act) {
     if (htp_is_hadamard(act) || htp_is_hadamard(a)) {
         return false;
     }
-    return wtype == GGML_TYPE_Q6_K || wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3;
+    return wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3;
 }
 
 static inline bool htp_mm_can_fuse_scale(const struct ggml_tensor * src0, const struct ggml_tensor * scale) {
@@ -2176,8 +2245,19 @@ static bool htp_kparams_solve_set_rows(
 
     const uint32_t nr = src0->ne[1];
 
+    uint32_t kv_fmt = HTP_SET_ROWS_KV_Q8_0;
+    if (dst->type == GGML_TYPE_Q8_0) {
+        const uint32_t kv_dim = htp_lookup_kv_int8_dim(dst);
+        if (kv_dim == 256u) {
+            kv_fmt = HTP_SET_ROWS_KV_INT8_256;
+        } else if (kv_dim == 128u) {
+            kv_fmt = HTP_SET_ROWS_KV_INT8_128;
+        }
+    }
+
     kparams->n_hvx       = (std::min)(htp_session_n_hvx(sess), nr);
     kparams->total_tasks = nr;
+    kparams->kv_fmt      = kv_fmt;
 
     struct htp_set_rows_vtcm_layout vtcm_layout;
     htp_set_rows_vtcm_layout_build(&vtcm_layout, src0->type, dst->type, src0->ne[0], kparams->n_hvx);

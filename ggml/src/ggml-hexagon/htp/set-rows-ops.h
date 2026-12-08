@@ -5,10 +5,17 @@
 #include "htp-tensor.h"
 #include "htp-vtcm.h"
 
+enum htp_set_rows_kv_fmt {
+    HTP_SET_ROWS_KV_Q8_0     = 0,
+    HTP_SET_ROWS_KV_INT8_128 = 1,
+    HTP_SET_ROWS_KV_INT8_256 = 2,
+};
+
 struct htp_set_rows_kernel_params {
     uint32_t n_hvx;
     uint32_t total_tasks;
     uint32_t vtcm_size;
+    uint32_t kv_fmt;
 };
 
 struct htp_set_rows_vtcm_layout {

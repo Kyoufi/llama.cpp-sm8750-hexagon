@@ -46,6 +46,8 @@ enum htp_fa_flags {
     HTP_FA_FLAG_HEAD_SPLIT = (1u << 1), // partition by KV heads in multicore (0 = token partition)
     HTP_FA_FLAG_MASK_BCAST = (1u << 2), // mask broadcast across heads
     HTP_FA_FLAG_PIPELINE   = (1u << 3), // pipelined HMX execution
+    HTP_FA_FLAG_K_INT8KV   = (1u << 4), // K cache uses HTP-INT8-KV layout (128 or 256)
+    HTP_FA_FLAG_V_INT8KV   = (1u << 5), // V cache uses HTP-INT8-KV layout (128 or 256)
 };
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,

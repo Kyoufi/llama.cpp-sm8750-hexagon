@@ -403,14 +403,22 @@ int op_set_rows(struct htp_ops_context * octx) {
         switch (octx->dst->type) {
             case HTP_TYPE_F32:  srctx.compute = set_rows_row_f32_f32;  break;
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f32;  break;
-            case HTP_TYPE_Q8_0: srctx.compute = (octx->src[0]->ne[0] == 512) ? set_rows_row_int8kv_f32 : (octx->src[0]->ne[0] == 1024) ? set_rows_row_int8kv128_f32 : set_rows_row_q8_0_f32; break;
+            case HTP_TYPE_Q8_0:
+                if (kparams->kv_fmt == HTP_SET_ROWS_KV_INT8_256)      { srctx.compute = set_rows_row_int8kv_f32; }
+                else if (kparams->kv_fmt == HTP_SET_ROWS_KV_INT8_128) { srctx.compute = set_rows_row_int8kv128_f32; }
+                else                                                  { srctx.compute = set_rows_row_q8_0_f32; }
+                break;
             default:            return HTP_STATUS_NO_SUPPORT;
         }
     } else if (octx->src[0]->type == HTP_TYPE_F16) {
         switch (octx->dst->type) {
             case HTP_TYPE_F32:  srctx.compute = set_rows_row_f32_f16;  break;
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f16;  break;
-            case HTP_TYPE_Q8_0: srctx.compute = (octx->src[0]->ne[0] == 512) ? set_rows_row_int8kv_f16 : (octx->src[0]->ne[0] == 1024) ? set_rows_row_int8kv128_f16 : set_rows_row_q8_0_f16; break;
+            case HTP_TYPE_Q8_0:
+                if (kparams->kv_fmt == HTP_SET_ROWS_KV_INT8_256)      { srctx.compute = set_rows_row_int8kv_f16; }
+                else if (kparams->kv_fmt == HTP_SET_ROWS_KV_INT8_128) { srctx.compute = set_rows_row_int8kv128_f16; }
+                else                                                  { srctx.compute = set_rows_row_q8_0_f16; }
+                break;
             default:            return HTP_STATUS_NO_SUPPORT;
         }
     } else {

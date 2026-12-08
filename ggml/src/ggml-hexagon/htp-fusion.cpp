@@ -1544,7 +1544,7 @@ static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, s
 
         const size_t act_idx = htp_mm_act_idx(nodes[c]);
         const ggml_tensor * act = nodes[c].inputs[act_idx];
-        if (act->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        if (!ggml_hexagon_tensor_is_fuseable(act) || (act->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             continue;
         }
 

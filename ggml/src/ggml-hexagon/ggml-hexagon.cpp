@@ -813,7 +813,22 @@ struct htp_tiled_disk_cache {
             return false;
         }
         if (e.raw_hash != hash_raw_ends(raw_data, raw_size)) return false;
-        return pread_all(fd, t->data, tiled_bytes, e.data_off);
+        if (tiled_bytes < 512 * 1024) {
+            return pread_all(fd, t->data, tiled_bytes, e.data_off);
+        }
+        struct pread_ctx {
+            int               fd;
+            uint8_t *         dst;
+            uint64_t          base_off;
+            std::atomic<bool> ok;
+        } pctx { fd, (uint8_t *) t->data, e.data_off, true };
+        htp_repack_parallel_bytes(tiled_bytes, 65536, [](size_t off, size_t len, void * c) {
+            auto * pc = (pread_ctx *) c;
+            if (!pread_all(pc->fd, pc->dst + off, len, pc->base_off + off)) {
+                pc->ok.store(false, std::memory_order_relaxed);
+            }
+        }, &pctx);
+        return pctx.ok.load(std::memory_order_acquire);
     }
 
     void write_entry(const ggml_tensor * t, const void * raw_data, size_t raw_size, size_t tiled_bytes) {
@@ -918,14 +933,6 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 #ifndef _WIN32
         get_tiled_disk_cache().write_entry(tensor, data, size, tiled_bytes);
-        // Release source mmap pages immediately after repacking to prevent 11+ GiB page-cache spike & kswapd thrashing
-        if (size >= 256 * 1024) {
-            const uintptr_t p_beg = ((uintptr_t) data + 4095u) & ~(uintptr_t) 4095u;
-            const uintptr_t p_end = ((uintptr_t) data + size) & ~(uintptr_t) 4095u;
-            if (p_end > p_beg) {
-                madvise((void *) p_beg, p_end - p_beg, MADV_DONTNEED);
-            }
-        }
 #endif
         return;
     }

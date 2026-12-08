@@ -85,6 +85,7 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
 }
 
 void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size);
+void htp_repack_parallel_bytes(size_t total_bytes, size_t align, void (*fn)(size_t off, size_t len, void * ctx), void * ctx);
 void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size);
 
 #endif // HTP_REPACK_H

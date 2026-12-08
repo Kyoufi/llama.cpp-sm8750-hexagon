@@ -35,9 +35,7 @@
 #    include <sal.h>
 #else
 #    include <semaphore.h>
-#    include <fcntl.h>
 #    include <sys/mman.h>
-#    include <sys/stat.h>
 #    include <unistd.h>
 #endif
 
@@ -1039,7 +1037,7 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
 }
 
 static size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 4096;  // 4 KB page alignment (satisfies 128B HVX alignment and zero-copy O_DIRECT pre-tiled GGUF loads)
+    return 128;  // HVX alignment
     GGML_UNUSED(buft);
 }
 
@@ -3576,117 +3574,6 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
     return &dev_ctx->buffer_type;
 }
 
-static size_t ggml_hexagon_prepacked_nbytes(const struct ggml_tensor * t) {
-    if (!t || !htp_can_repack_on_load(t)) {
-        return 0;
-    }
-    const int64_t ne0_pad = hex_round_up(t->ne[0], 32);
-    const int64_t ne1_pad = hex_round_up(t->ne[1], 32);
-    return htp_tiled_row_size(t->type, ne0_pad) * (size_t) ne1_pad * (size_t) t->ne[2] * (size_t) t->ne[3];
-}
-
-static void ggml_hexagon_prepack_tensor(const struct ggml_tensor * t, const void * src_raw, size_t src_size, void * dst_tiled, size_t dst_size) {
-    GGML_UNUSED(dst_size);
-    struct ggml_tensor tmp = *t;
-    tmp.data = dst_tiled;
-    htp_repack_tensor_tiled(&tmp, src_raw, src_size);
-}
-
-static bool htp_pread_all_fd(int fd, void * dst, size_t n, uint64_t off) {
-#ifdef _WIN32
-    GGML_UNUSED(fd); GGML_UNUSED(dst); GGML_UNUSED(n); GGML_UNUSED(off);
-    return false;
-#else
-    uint8_t * p = (uint8_t *) dst;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = pread(fd, p + done, n - done, (off_t) (off + done));
-        if (r <= 0) return false;
-        done += (size_t) r;
-    }
-    return true;
-#endif
-}
-
-static bool ggml_hexagon_load_prepacked_tensor(struct ggml_tensor * tensor, const void * mmap_src, int fd_buf, uint64_t file_offset, size_t tiled_bytes) {
-    if (!tensor || !tensor->data || tiled_bytes == 0) {
-        return false;
-    }
-    const size_t expected = ggml_hexagon_prepacked_nbytes(tensor);
-    if (expected != tiled_bytes) {
-        GGML_LOG_ERROR("ggml-hex: prepacked size mismatch for '%s' (file=%zu expected=%zu)\n",
-                       tensor->name, tiled_bytes, expected);
-        return false;
-    }
-
-    if (mmap_src != nullptr) {
-#ifndef _WIN32
-        if (tiled_bytes >= 256 * 1024) {
-            const uintptr_t p0  = (uintptr_t) mmap_src & ~(uintptr_t) 4095u;
-            const size_t    len = tiled_bytes + ((uintptr_t) mmap_src - p0);
-            madvise((void *) p0, len, MADV_WILLNEED);
-        }
-#endif
-        if (tiled_bytes < 256 * 1024) {
-            memcpy(tensor->data, mmap_src, tiled_bytes);
-        } else {
-            struct copy_ctx {
-                const uint8_t * src;
-                uint8_t *       dst;
-            } cctx { (const uint8_t *) mmap_src, (uint8_t *) tensor->data };
-            htp_repack_parallel_bytes(tiled_bytes, 65536, [](size_t off, size_t len, void * c) {
-                auto * cc = (copy_ctx *) c;
-                memcpy(cc->dst + off, cc->src + off, len);
-            }, &cctx);
-        }
-#ifndef _WIN32
-        if (tiled_bytes >= 256 * 1024) {
-            const uintptr_t d0 = ((uintptr_t) mmap_src + 4095u) & ~(uintptr_t) 4095u;
-            const uintptr_t d1 = ((uintptr_t) mmap_src + tiled_bytes) & ~(uintptr_t) 4095u;
-            if (d1 > d0) {
-                madvise((void *) d0, d1 - d0, MADV_DONTNEED);
-            }
-        }
-#endif
-        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
-        return true;
-    }
-
-#ifdef _WIN32
-    GGML_UNUSED(fd_buf); GGML_UNUSED(file_offset);
-    return false;
-#else
-    if (fd_buf < 0) {
-        return false;
-    }
-    if (tiled_bytes < 512 * 1024) {
-        if (!htp_pread_all_fd(fd_buf, tensor->data, tiled_bytes, file_offset)) {
-            return false;
-        }
-    } else {
-        struct pread_ctx {
-            int               fd;
-            uint8_t *         dst;
-            uint64_t          base_off;
-            std::atomic<bool> ok;
-        } pctx { fd_buf, (uint8_t *) tensor->data, file_offset, true };
-        htp_repack_parallel_bytes(tiled_bytes, 256 * 1024, [](size_t off, size_t len, void * c) {
-            auto * pc = (pread_ctx *) c;
-            if (!htp_pread_all_fd(pc->fd, pc->dst + off, len, pc->base_off + off)) {
-                pc->ok.store(false, std::memory_order_relaxed);
-            }
-        }, &pctx);
-        if (!pctx.ok.load(std::memory_order_acquire)) {
-            return false;
-        }
-        posix_fadvise(fd_buf, (off_t) file_offset, (off_t) tiled_bytes, POSIX_FADV_DONTNEED);
-    }
-
-    ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
-    return true;
-#endif
-}
-
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
@@ -3700,15 +3587,6 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
-    }
-    if (strcmp(name, "ggml_hexagon_prepacked_nbytes") == 0) {
-        return (void *) ggml_hexagon_prepacked_nbytes;
-    }
-    if (strcmp(name, "ggml_hexagon_prepack_tensor") == 0) {
-        return (void *) ggml_hexagon_prepack_tensor;
-    }
-    if (strcmp(name, "ggml_hexagon_load_prepacked_tensor") == 0) {
-        return (void *) ggml_hexagon_load_prepacked_tensor;
     }
     return NULL;
 }

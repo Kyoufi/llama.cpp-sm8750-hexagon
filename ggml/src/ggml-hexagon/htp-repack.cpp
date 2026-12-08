@@ -2074,17 +2074,3 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
     }
 }
 
-void htp_repack_parallel_bytes(size_t total_bytes, size_t align, void (*fn)(size_t off, size_t len, void * ctx), void * ctx) {
-    if (total_bytes <= 256 * 1024) {
-        fn(0, total_bytes, ctx);
-        return;
-    }
-    const size_t n_blocks = (total_bytes + align - 1) / align;
-    get_repack_pool().parallel_for((int64_t) n_blocks, total_bytes, [&](int64_t b0, int64_t b1) {
-        const size_t off = (size_t) b0 * align;
-        const size_t end = std::min<size_t>((size_t) b1 * align, total_bytes);
-        if (off < end) {
-            fn(off, end - off, ctx);
-        }
-    });
-}

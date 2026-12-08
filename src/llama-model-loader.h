@@ -32,7 +32,6 @@ struct llama_model_loader {
     struct llama_tensor_weight {
         uint16_t  idx; // source file index
         size_t   offs; // tensor data offset in the original file
-        size_t   tiled_nbytes = 0; // non-zero when stored pre-tiled for Hexagon V79
 
         ggml_tensor * tensor;
 
@@ -42,16 +41,8 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' not found in the model", ggml_get_name(tensor)));
             }
 
-            const int64_t kt = gguf_find_key(gguf_ctx, "hexagon.tiled_nbytes");
-            if (kt >= 0 && gguf_get_kv_type(gguf_ctx, kt) == GGUF_TYPE_ARRAY &&
-                gguf_get_arr_type(gguf_ctx, kt) == GGUF_TYPE_UINT64 &&
-                (size_t) tensor_idx < gguf_get_arr_n(gguf_ctx, kt)) {
-                tiled_nbytes = (size_t) ((const uint64_t *) gguf_get_arr_data(gguf_ctx, kt))[tensor_idx];
-            }
-
             offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
-            const size_t data_nbytes = tiled_nbytes > 0 ? tiled_nbytes : ggml_nbytes(tensor);
-            if (offs + data_nbytes < offs || offs + data_nbytes > file->size()) {
+            if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
@@ -126,7 +117,6 @@ struct llama_model_loader {
     } lazy;
 
     llama_files files;
-    std::vector<std::string> file_paths;
     llama_ftype ftype;
     llama_fver  fver;
 

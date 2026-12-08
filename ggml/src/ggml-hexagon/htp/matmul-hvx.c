@@ -2245,8 +2245,12 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
 
     const bool is_tiled = htp_tensor_is_tiled(src0);
 
+    const uint32_t eff_nhvx = (kparams->n_hvx > 0 && kparams->n_hvx < octx->n_hvx) ? kparams->n_hvx : octx->n_hvx;
+
     // Compute src0_nrows_per_hvx
-    mmctx->src0_nrows_per_hvx = fastdiv(nrows + octx->n_hvx - 1, &octx->n_hvx_div);
+    mmctx->src0_nrows_per_hvx = (eff_nhvx == octx->n_hvx)
+                              ? fastdiv(nrows + octx->n_hvx - 1, &octx->n_hvx_div)
+                              : ((nrows + eff_nhvx - 1) / eff_nhvx);
     if (is_tiled) {
         mmctx->src0_nrows_per_hvx = hex_round_up(mmctx->src0_nrows_per_hvx, 32);
     } else {
@@ -2350,13 +2354,13 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
     const uint32_t m_layout_rows = m_chunk;
 
     struct htp_mm_hvx_vtcm_layout L;
-    htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, ne10, m_layout_rows, octx->n_hvx,
+    htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, ne10, m_layout_rows, eff_nhvx,
                                     dst_row_size, src0_row_size, act_elem_size, bias ? bias->nb[1] : 0,
                                     (size_t) kparams->vtcm_scale_size, kparams->n_prefetch, false, false);
 
     mmctx->vtcm_act_size_per_hvx  = L.act_bytes;
-    mmctx->vtcm_src0_size_per_hvx = fastdiv(L.src0_bytes, &octx->n_hvx_div);
-    mmctx->vtcm_dst_size_per_hvx  = fastdiv(L.dst_bytes, &octx->n_hvx_div);
+    mmctx->vtcm_src0_size_per_hvx = (eff_nhvx == octx->n_hvx) ? fastdiv(L.src0_bytes, &octx->n_hvx_div) : (L.src0_bytes / eff_nhvx);
+    mmctx->vtcm_dst_size_per_hvx  = (eff_nhvx == octx->n_hvx) ? fastdiv(L.dst_bytes, &octx->n_hvx_div) : (L.dst_bytes / eff_nhvx);
 
     const size_t vtcm_size = L.total_bytes;
 
@@ -2441,7 +2445,7 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
                 hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, m_start, cur_m_rows);
             }
 
-            work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, octx->n_hvx);
+            work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, eff_nhvx);
         }
     } else {
         mmctx->cur_m_start = 0;
@@ -2456,7 +2460,7 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
             hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
         }
 
-        work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, octx->n_hvx);
+        work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, eff_nhvx);
     }
 
     return HTP_STATUS_OK;

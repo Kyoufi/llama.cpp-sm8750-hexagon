@@ -1132,30 +1132,34 @@ static void htp_kparams_solve_hvx_mm(
                                       ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
 
                 struct htp_mm_hvx_vtcm_layout L;
-                uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
-                uint32_t best_n_prefetch = 2;
-                for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
-                    htp_mm_hvx_vtcm_layout_build_ex(
-                        &L, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                        dst_row_size, src0->nb[1], act_elem_size, bias_row_size, scale_size, d, false, false
-                    );
-                    if (L.total_bytes <= vtcm_budget) {
-                        best_n_prefetch = d;
-                        break;
+                uint32_t max_prefetch = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+                // Step down HVX thread count only when huge K (e.g. Mistral-24B n_ff=32768 Q5_K) overflows 8MB VTCM at full n_hvx
+                for (uint32_t nh = n_hvx; nh >= 1; --nh) {
+                    uint32_t best_n_prefetch = 2;
+                    for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
+                        htp_mm_hvx_vtcm_layout_build_ex(
+                            &L, kparams->kernel_type, wtype, ne10, src1_nrows, nh,
+                            dst_row_size, src0->nb[1], act_elem_size, bias_row_size, scale_size, d, false, false
+                        );
+                        if (L.total_bytes <= vtcm_budget) {
+                            best_n_prefetch = d;
+                            break;
+                        }
                     }
-                }
 
-                uint32_t m_chunk = 0;
-                if (htp_mm_hvx_solve_vtcm_params_ex(
-                        kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                        dst_row_size, src0->nb[1], act_elem_size, bias_row_size, scale_size, best_n_prefetch, vtcm_budget,
-                        &L, &m_chunk)) {
-                    kparams->n_prefetch      = best_n_prefetch;
-                    kparams->m_chunk         = (m_chunk < (uint32_t) src1_nrows) ? m_chunk : 0;
-                    kparams->vtcm_size       = L.total_bytes;
-                    kparams->vtcm_bias_size  = L.bias_bytes;
-                    kparams->vtcm_scale_size = (int32_t) L.scale_bytes;
-                    return;
+                    uint32_t m_chunk = 0;
+                    if (htp_mm_hvx_solve_vtcm_params_ex(
+                            kparams->kernel_type, wtype, ne10, src1_nrows, nh,
+                            dst_row_size, src0->nb[1], act_elem_size, bias_row_size, scale_size, best_n_prefetch, vtcm_budget,
+                            &L, &m_chunk)) {
+                        kparams->n_hvx           = (uint8_t) nh;
+                        kparams->n_prefetch      = best_n_prefetch;
+                        kparams->m_chunk         = (m_chunk < (uint32_t) src1_nrows) ? m_chunk : 0;
+                        kparams->vtcm_size       = L.total_bytes;
+                        kparams->vtcm_bias_size  = L.bias_bytes;
+                        kparams->vtcm_scale_size = (int32_t) L.scale_bytes;
+                        return;
+                    }
                 }
             }
 

@@ -296,12 +296,16 @@ struct htp_prof_desc {
     uint32_t pmu[HTP_PROF_PMU_NCNT]; // PMU counters
 };
 
+#define HTP_OPBATCH_FLAG_SKIP_PRE_FLUSH (1u << 0)
+#define HTP_OPBATCH_FLAG_NO_HMX         (1u << 1)
+
 struct htp_opbatch_req {
     uint64_t seq;         // Sequence number
     uint32_t n_bufs;      // Number of buffers
     uint32_t n_tensors;   // Number of tensors
     uint32_t n_ops;       // Number of ops
     uint32_t n_traces;    // Number of trace descriptors per thread
+    uint32_t flags;       // HTP_OPBATCH_FLAG_*
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0

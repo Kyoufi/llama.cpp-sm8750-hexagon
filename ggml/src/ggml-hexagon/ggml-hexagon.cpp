@@ -333,6 +333,7 @@ struct ggml_hexagon_session {
     uint64_t vtcm_size   = 0;
     size_t   max_vmem    = 0;
     uint32_t fence_seq   = 0;
+    bool     in_graph_cont = false;
 
     std::atomic<uint64_t> batch_req_seq{0};
     std::atomic<uint64_t> batch_rsp_seq{0};
@@ -2088,6 +2089,39 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
         flush_pending(false);
         op_queue->push(req, dbuf, op_batch, seq);
     }
+    req.flags = 0;
+    if (this->in_graph_cont) {
+        req.flags |= HTP_OPBATCH_FLAG_SKIP_PRE_FLUSH;
+    }
+    bool batch_needs_hmx = false;
+    for (uint32_t oi = 0; oi < op_batch->n_ops; ++oi) {
+        const auto & nd = op_batch->ops[oi];
+        switch (nd.opcode) {
+            case HTP_OP_MUL_MAT:
+            case HTP_OP_MUL_MAT_ADD:
+            case HTP_OP_MUL_MAT_NX:
+            case HTP_OP_MUL_MAT_NX_GLU:
+            case HTP_OP_MUL_MAT_ID:
+            case HTP_OP_MUL_MAT_ID_NX:
+                if (nd.kparams<htp_mm_kernel_params>()->n_hmx != 0) batch_needs_hmx = true;
+                break;
+            case HTP_OP_FLASH_ATTN_EXT:
+                if (nd.kparams<htp_fa_kernel_params>()->kernel_type != HTP_FA_KERNEL_HVX) batch_needs_hmx = true;
+                break;
+            case HTP_OP_GATED_DELTA_NET:
+            case HTP_OP_SSM_SCAN:
+            case HTP_OP_LIGHTNING_INDEXER:
+                batch_needs_hmx = true;
+                break;
+            default:
+                break;
+        }
+        if (batch_needs_hmx) break;
+    }
+    if (!batch_needs_hmx) {
+        req.flags |= HTP_OPBATCH_FLAG_NO_HMX;
+    }
+    this->in_graph_cont = true;
 
     for (auto & sub : this->mdev.sessions) {
         htp_opbatch_req sub_req {};
@@ -2743,6 +2777,7 @@ ggml_hexagon_session::~ggml_hexagon_session() noexcept(true) {
 
 static const char * ggml_backend_hexagon_name(ggml_backend_t backend) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+    sess->in_graph_cont = false;
     return sess->c_name();
 }
 
@@ -3687,6 +3722,7 @@ static size_t ggml_hexagon_moe_evict(void) {
             continue;
         }
         auto * sess = slab.sbuf->sess;
+    sess->in_graph_cont = false;
         if (flushed.insert(sess).second) {
             sess->flush_sync();
             for (size_t c = 0; c < ggml_hexagon_session::GRAPH_CACHE_SIZE; ++c) {

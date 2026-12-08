@@ -744,16 +744,6 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 #endif
         htp_repack_tensor_tiled(tensor, data, size);
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
-#ifndef _WIN32
-        // Drop raw mmap pages after repacking into rpcmem to prevent kswapd/ZRAM thrashing on large models
-        if (size >= 256 * 1024) {
-            const uintptr_t d0 = ((uintptr_t) data + 4095u) & ~(uintptr_t) 4095u;
-            const uintptr_t d1 = ((uintptr_t) data + size) & ~(uintptr_t) 4095u;
-            if (d1 > d0) {
-                madvise((void *) d0, d1 - d0, MADV_DONTNEED);
-            }
-        }
-#endif
         return;
     }
 
@@ -3639,15 +3629,6 @@ static bool ggml_hexagon_load_prepacked_tensor(struct ggml_tensor * tensor, cons
                 memcpy(cc->dst + off, cc->src + off, len);
             }, &cctx);
         }
-#ifndef _WIN32
-        if (tiled_bytes >= 256 * 1024) {
-            const uintptr_t d0 = ((uintptr_t) mmap_src + 4095u) & ~(uintptr_t) 4095u;
-            const uintptr_t d1 = ((uintptr_t) mmap_src + tiled_bytes) & ~(uintptr_t) 4095u;
-            if (d1 > d0) {
-                madvise((void *) d0, d1 - d0, MADV_DONTNEED);
-            }
-        }
-#endif
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
         return true;
     }

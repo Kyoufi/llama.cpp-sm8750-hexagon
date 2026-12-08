@@ -1236,9 +1236,12 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
         if (unit.size == 0) {
             continue;
         }
+        const size_t slab_cap = opt_moe_separate
+            ? std::min<size_t>(max_size, unit.is_moe ? (768ul * 1024 * 1024) : (512ul * 1024 * 1024))
+            : max_size;
         bool placed = false;
         for (auto & item : plan) {
-            if (item.is_moe == unit.is_moe && item.size + unit.size <= max_size) {
+            if (item.is_moe == unit.is_moe && item.size + unit.size <= slab_cap) {
                 item.size += unit.size;
                 item.units.push_back(unit);
                 placed = true;

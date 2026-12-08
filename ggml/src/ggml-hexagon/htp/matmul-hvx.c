@@ -114,6 +114,12 @@ static inline uint32_t hvx_mm_vtcm_tile_stride(int type, uint32_t tile_size, uin
     }
     return padded_size;
 }
+static inline uint32_t hvx_mm_dma_dst_stride(int type, uint32_t tile_size, uint32_t aligned_tile_size) {
+    if (type == HTP_TYPE_IQ3_S) {
+        return tile_size; // 480B 1D contiguous DMA burst; slot spacing stays 1024B so 2x512B vgather scratch at end of row never collides with next slot!
+    }
+    return aligned_tile_size;
+}
 
 static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     htp_matmul_preamble;
@@ -166,7 +172,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         for (uint32_t d = 0; d < eff_p && push_ct < ct_end; d++, push_ct++) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (size_t) d * tile_row_transfer_size_aligned,
                            src0_row + (dma_addr_t) push_ct * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
             q_kind[q_tail++ & 63u] = 0;
         }
         uint32_t wslot = 0, dslot = 0;
@@ -203,7 +209,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
             if (push_ct < ct_end) {
                 dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (size_t) wslot * tile_row_transfer_size_aligned,
                                src0_row + (dma_addr_t) push_ct * tile_row_stride),
-                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                               hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                 q_kind[q_tail++ & 63u] = 0;
                 push_ct++;
                 if (++wslot == eff_p) wslot = 0;
@@ -214,7 +220,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     }
 
     dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
-                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                   hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
 
     for (uint32_t ct = ct_start; ct < ct_end; ct++) {
         const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -249,7 +255,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
         if (ct + 1 < ct_end) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) (ct + 1) * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
         }
     }
 }
@@ -304,7 +310,7 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         }
         for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_row_transfer_size_aligned,
-                           src0_row + push_ct * tile_row_stride), aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           src0_row + push_ct * tile_row_stride), hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
         }
     }
 
@@ -328,7 +334,7 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
         if (push_ct < ct_end) {
             dma_queue_push(dma_q, dma_make_data(w_tile, src0_row + push_ct * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
             push_ct++;
         }
     }
@@ -424,7 +430,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
             uint32_t push_ct = ct_start;
             for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
                 dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr + d * tile_row_transfer_size_aligned,
-                                src_w_row + (dma_addr_t) push_ct * tile_row_stride), aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                src_w_row + (dma_addr_t) push_ct * tile_row_stride), hvx_mm_dma_dst_stride(src_w->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
             }
 
             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
@@ -440,7 +446,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
                 if (push_ct < ct_end) {
                     dma_queue_push(dma_q, dma_make_data(w_tile, src_w_row + (dma_addr_t) push_ct * tile_row_stride),
-                                    aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                    hvx_mm_dma_dst_stride(src_w->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                     push_ct++;
                 }
             }
@@ -455,7 +461,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
             for (uint32_t d = 0; d < eff_p && push_ct < ct_end; d++, push_ct++) {
                 dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr + (size_t) d * tile_row_transfer_size_aligned,
                                src_w_row + (dma_addr_t) push_ct * tile_row_stride),
-                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                               hvx_mm_dma_dst_stride(src_w->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                 q_kind[q_tail++ & 63u] = 0;
             }
             uint32_t wslot = 0, dslot = 0;
@@ -492,7 +498,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 if (push_ct < ct_end) {
                     dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr + (size_t) wslot * tile_row_transfer_size_aligned,
                                    src_w_row + (dma_addr_t) push_ct * tile_row_stride),
-                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                   hvx_mm_dma_dst_stride(src_w->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                     q_kind[q_tail++ & 63u] = 0;
                     push_ct++;
                     if (++wslot == eff_p) wslot = 0;
@@ -501,7 +507,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
             while (q_head != q_tail) { dma_queue_pop(dma_q); q_head++; }
         } else {
             dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) ct_start * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src_w->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
 
             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
                 const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -535,7 +541,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
                 if (ct + 1 < ct_end) {
                     dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) (ct + 1) * tile_row_stride),
-                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                   hvx_mm_dma_dst_stride(src_w->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                 }
             }
         }
@@ -951,7 +957,7 @@ static void hvx_mm_4d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         uint8_t * restrict vtcm_dst_ptr = mmctx->vtcm_dst + mmctx->vtcm_dst_size_per_hvx * ith;
 
         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_slice + (dma_addr_t) ct_start * tile_row_stride),
-                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                       hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
 
         for (uint32_t ct = ct_start; ct < ct_end; ct++) {
             const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -1001,7 +1007,7 @@ static void hvx_mm_4d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
             if (ct + 1 < ct_end) {
                 dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_slice + (dma_addr_t) (ct + 1) * tile_row_stride),
-                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                               hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
             }
         }
         b_grp_start = b_grp_end;
@@ -1441,7 +1447,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                     const uint32_t pct = ct_base + (push_t % n_ct_e);
                     dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (size_t) d * tile_row_aligned,
                                    src0->data + (dma_addr_t) pa * nb02 + (dma_addr_t) pct * tile_row_stride),
-                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                   hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                     q_kind[q_tail++ & 63u] = 0;
                 }
                 uint32_t wslot = 0, dslot = 0;
@@ -1495,7 +1501,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                         const uint32_t pct = ct_base + (push_t % n_ct_e);
                         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (size_t) wslot * tile_row_aligned,
                                        src0->data + (dma_addr_t) pa * nb02 + (dma_addr_t) pct * tile_row_stride),
-                                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                       hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                         q_kind[q_tail++ & 63u] = 0;
                         push_t++;
                         if (++wslot == eff_p) wslot = 0;
@@ -1525,7 +1531,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         const uint32_t ct_end   = (src0_end_row + 31) / 32;
 
         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
-                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                       hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
 
         for (uint32_t ct = ct_start; ct < ct_end; ct++) {
             const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -1558,7 +1564,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
             if (ct + 1 < ct_end) {
                 dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) (ct + 1) * tile_row_stride),
-                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                               hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
             }
         }
     }
@@ -1630,7 +1636,7 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         const uint32_t ct = ct0_all + (push_t - ai * n_ct_e);
         const dma_addr_t src_addr = src0->data + (dma_addr_t) active_eid[ai] * nb02 + (dma_addr_t) ct * tile_row_stride;
         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_row_transfer_size_aligned, src_addr),
-                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                       hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
         q_kind[q_tail++ & 63u] = 0u;
     }
 
@@ -1671,7 +1677,7 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
             const uint32_t pct = ct0_all + (push_t - pai * n_ct_e);
             const dma_addr_t src_addr = src0->data + (dma_addr_t) active_eid[pai] * nb02 + (dma_addr_t) pct * tile_row_stride;
             dma_queue_push(dma_q, dma_make_data(w_tile, src_addr),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
             q_kind[q_tail++ & 63u] = 0u;
             push_t++;
         }
@@ -1798,7 +1804,7 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
             + (dma_addr_t) active_eid[pai] * wp_info[pwi].src_w->nb[2]
             + (dma_addr_t) pct * wp_info[pwi].tile_row_stride;
         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * wp_info[pwi].tile_row_transfer_size_aligned, src_addr),
-                       aligned_tile_size, tile_size, tile_size, wp_info[pwi].n_k_tiles_w);
+                       hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, wp_info[pwi].n_k_tiles_w);
         q_kind[q_tail++ & 63u] = 0u;
     }
 
@@ -1840,7 +1846,7 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 + (dma_addr_t) active_eid[pai] * wp_info[pwi].src_w->nb[2]
                 + (dma_addr_t) pct * wp_info[pwi].tile_row_stride;
             dma_queue_push(dma_q, dma_make_data(w_tile, src_addr),
-                           aligned_tile_size, tile_size, tile_size, wp_info[pwi].n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, wp_info[pwi].n_k_tiles_w);
             q_kind[q_tail++ & 63u] = 0u;
             push_t++;
         }
@@ -1929,7 +1935,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                     const struct htp_tensor * sw = octx->src[pi];
                     dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (size_t) d * tile_row_aligned,
                                    sw->data + (dma_addr_t) pa * sw->nb[2] + (dma_addr_t) pct * tile_row_stride),
-                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                   hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                     q_kind[q_tail++ & 63u] = 0;
                 }
                 uint32_t wslot = 0, dslot = 0;
@@ -1994,7 +2000,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                         const struct htp_tensor * psw = octx->src[ppi];
                         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (size_t) wslot * tile_row_aligned,
                                        psw->data + (dma_addr_t) pa * psw->nb[2] + (dma_addr_t) pct * tile_row_stride),
-                                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                       hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                         q_kind[q_tail++ & 63u] = 0;
                         push_t++;
                         if (++wslot == eff_p) wslot = 0;
@@ -2050,7 +2056,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
             const uint32_t ct_end   = (src0_end_row + 31) / 32;
 
             dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                           hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
 
             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
                 const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -2083,7 +2089,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
                 if (ct + 1 < ct_end) {
                     dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) (ct + 1) * tile_row_stride),
-                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                                   hvx_mm_dma_dst_stride(src0->type, tile_size, aligned_tile_size), tile_size, tile_size, n_k_tiles_w);
                 }
             }
         }

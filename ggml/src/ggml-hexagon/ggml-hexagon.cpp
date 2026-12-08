@@ -742,16 +742,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 #endif
         htp_repack_tensor_tiled(tensor, data, size);
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
-#ifndef _WIN32
-        // Drop raw mmap pages after repacking into rpcmem to prevent kswapd/ZRAM thrashing on large models
-        if (size >= 256 * 1024) {
-            const uintptr_t d0 = ((uintptr_t) data + 4095u) & ~(uintptr_t) 4095u;
-            const uintptr_t d1 = ((uintptr_t) data + size) & ~(uintptr_t) 4095u;
-            if (d1 > d0) {
-                madvise((void *) d0, d1 - d0, MADV_DONTNEED);
-            }
-        }
-#endif
+
         return;
     }
 
@@ -1215,15 +1206,38 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer_n(
         ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
     const ggml_backend_hexagon_alloc_buffer_n_plan_t plan = ggml_backend_hexagon_alloc_buffer_n_plan(buft, tensors, n_tensors);
 
-    std::vector<ggml_backend_buffer_t> buffers;
-    buffers.reserve(plan.size());
+    std::vector<ggml_backend_buffer_t> buffers(plan.size(), nullptr);
 
-    for (const auto & item : plan) {
-        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, item.size);
+    // Ensure HTP session is initialized once on main thread before parallel DMA-BUF allocation
+    static_cast<ggml_backend_hexagon_buffer_type_context *>(buft->context)->dev_ctx->session();
+
+    // Parallelize DMA-BUF (rpcmem_alloc2) kernel page allocation/zeroing across up to 4 threads
+    if (plan.size() >= 2) {
+        const size_t n_workers = std::min<size_t>(4, plan.size());
+        std::atomic<size_t> next_idx{0};
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+        for (size_t w = 0; w < n_workers; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= plan.size()) break;
+                    buffers[i] = ggml_backend_buft_alloc_buffer(buft, plan[i].size);
+                }
+            });
+        }
+        for (auto & th : workers) th.join();
+    } else if (plan.size() == 1) {
+        buffers[0] = ggml_backend_buft_alloc_buffer(buft, plan[0].size);
+    }
+
+    for (size_t pi = 0; pi < plan.size(); ++pi) {
+        const auto & item = plan[pi];
+        ggml_backend_buffer_t buffer = buffers[pi];
         if (buffer == NULL) {
             GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(buft), item.size);
             for (ggml_backend_buffer_t b : buffers) {
-                ggml_backend_buffer_free(b);
+                if (b) ggml_backend_buffer_free(b);
             }
             return NULL;
         }
@@ -1248,13 +1262,10 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer_n(
         if (t_failed != NULL) {
             GGML_LOG_ERROR("%s: failed to initialize tensor %s\n", __func__, t_failed->name);
             for (ggml_backend_buffer_t b : buffers) {
-                ggml_backend_buffer_free(b);
+                if (b) ggml_backend_buffer_free(b);
             }
-            ggml_backend_buffer_free(buffer);
             return NULL;
         }
-
-        buffers.push_back(buffer);
     }
 
     if (buffers.empty()) {

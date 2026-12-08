@@ -582,8 +582,7 @@ static __attribute__((noinline)) void fa_hvx_split_exp_weights(float * dst, cons
 
 // In-place 6-instruction HVX dequant of HTP-INT8-KV (256 contiguous int8s + float scale at +256) -> 256 FP16s (512 B)
 static inline void hvx_dequant_int8kv_256_inplace_f16(uint8_t * row) {
-    uint16_t sc16; memcpy(&sc16, row + 268, 2);
-    const HVX_Vector vsc = Q6_Vh_vsplat_R((int32_t) sc16);
+    const HVX_Vector vsc = hvx_vec_repl_f16(Q6_V_vror_VR(*(const HVX_UVector *) (row + 144), 124));
     const HVX_Vector q0  = *(const HVX_UVector *) (row +   0);
     const HVX_Vector q1  = *(const HVX_UVector *) (row + 128);
     const HVX_VectorPair p0 = Q6_Wh_vunpack_Vb(q0);
@@ -603,8 +602,7 @@ static inline HVX_VectorPair hvx_dequant_int8kv_128_f16(const uint8_t * q_ptr, u
 
 
 static inline void hvx_dequant_int8kv_128_inplace_f16(uint8_t * row) {
-    uint16_t sc16; memcpy(&sc16, row + 134, 2);
-    const HVX_Vector vsc = Q6_Vh_vsplat_R((int32_t) sc16);
+    const HVX_Vector vsc = hvx_vec_repl_f16(Q6_V_vror_VR(*(const HVX_UVector *) (row + 8), 126));
     const HVX_Vector q0  = *(const HVX_UVector *) row;
     const HVX_VectorPair p0 = Q6_Wh_vunpack_Vb(q0);
     hvx_vec_store_u(row +   0, 128, hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vh(Q6_V_lo_W(p0)), vsc));

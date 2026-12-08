@@ -667,6 +667,12 @@ inline ggml_tensor ggml_hexagon_session::make_fence_tensor(const volatile void *
     return t;
 }
 
+static bool opt_moe_separate = false;
+
+static void ggml_hexagon_set_moe_separate(bool enable) {
+    opt_moe_separate = enable;
+}
+
 static inline bool htp_is_moe_expert_tensor(const struct ggml_tensor * t) {
     if (!t || t->ne[2] <= 1 || strstr(t->name, "_exps") == nullptr) {
         return false;
@@ -1196,7 +1202,7 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
 
         int kind = -1, layer = -1;
         const bool has_layer   = ggml_hexagon_tensor_layer(t, kind, layer);
-        const bool unit_is_moe = htp_is_moe_expert_tensor(t);
+        const bool unit_is_moe = opt_moe_separate && htp_is_moe_expert_tensor(t);
 
         while (has_layer && unit_last < n_tensors) {
             struct ggml_tensor * next = tensors[unit_last];
@@ -1208,7 +1214,7 @@ static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buf
             int next_kind = -1, next_layer = -1;
             if (!ggml_hexagon_tensor_layer(next, next_kind, next_layer) ||
                 next_kind != kind || next_layer != layer ||
-                htp_is_moe_expert_tensor(next) != unit_is_moe) {
+                (opt_moe_separate && htp_is_moe_expert_tensor(next)) != unit_is_moe) {
                 break;
             }
 
@@ -3804,6 +3810,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
     }
+    if (strcmp(name, "ggml_hexagon_set_moe_separate") == 0) {
+        return (void *) ggml_hexagon_set_moe_separate;
+    }
     if (strcmp(name, "ggml_hexagon_moe_evict") == 0) {
         return (void *) ggml_hexagon_moe_evict;
     }
@@ -3991,6 +4000,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
     const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
     const char * str_hostbuf  = getenv("GGML_HEXAGON_HOSTBUF");
+    const char * str_moe_sep  = getenv("GGML_HEXAGON_MOE_SEPARATE");
+    if (str_moe_sep) opt_moe_separate = atoi(str_moe_sep) != 0;
     const char * str_dma64    = getenv("GGML_HEXAGON_DMA64");
     const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
 

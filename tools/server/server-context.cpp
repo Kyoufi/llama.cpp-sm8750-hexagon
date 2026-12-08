@@ -1413,6 +1413,14 @@ private:
         }
 
 
+        if (params_base.moe_idle_seconds >= 0) {
+            if (ggml_backend_reg_t hex_reg = ggml_backend_reg_by_name("HTP")) {
+                using set_moe_sep_fn = void (*)(bool);
+                if (auto fn = (set_moe_sep_fn) ggml_backend_reg_get_proc_address(hex_reg, "ggml_hexagon_set_moe_separate")) {
+                    fn(true);
+                }
+            }
+        }
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 

@@ -366,7 +366,8 @@ void htp_kparams_scan_kv_caches(const struct ggml_cgraph * graph) {
                 const struct ggml_tensor * root = htp_root_tensor(kv);
                 if (root && root->data && htp_is_attn_kv_cache_tensor(root)) {
                     const uint32_t d = (uint32_t) kv->ne[0];
-                    if (d == 128u || d == 256u || d == 512u) {
+                    // Require root->ne[0] % d == 0 so MLA V-views (e.g. GigaChat3.1 DV=512 inside DK=576 cache) stay standard Q8_0!
+                    if ((d == 128u || d == 256u || d == 512u) && (root->ne[0] % d == 0)) {
                         fa_dims[root->data] = d;
                     }
                 }

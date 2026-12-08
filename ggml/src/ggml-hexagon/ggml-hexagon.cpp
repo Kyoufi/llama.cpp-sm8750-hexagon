@@ -92,7 +92,7 @@ size_t opt_vmem       = HTP_OP_MAX_VMEM_DEFAULT;  // max available va space for 
 int    opt_etm        = 0;
 int    opt_verbose    = 0;
 int    opt_profile    = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
-bool   opt_hostbuf    = true;
+bool   opt_hostbuf    = false;
 bool   opt_dma64      = false;
 int    opt_power_mode = HTP_POWER_MODE_BURST; // DCVS/HMX power profile requested at session start
 
@@ -2695,6 +2695,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         htp_lower_reset_graph(graph);
         htp_fusion_tag_graph(graph);
+        htp_kparams_scan_kv_caches(graph);
 
         auto & nodes = sess->graph_cache[slot].nodes;
         nodes.clear();

@@ -865,6 +865,15 @@ struct server_slot {
                     {"n_decoded",      stats.n_gen},
                 }
             });
+            res["timings"] = {
+                {"prompt_ms",            stats.t_prompt_ms()},
+                {"prompt_per_second",    stats.n_prompt_tps()},
+                {"gen_ms",               stats.t_gen_ms()},
+                {"predicted_per_second", stats.n_gen_tps()},
+                {"draft_n",              stats.n_draft_tokens},
+                {"draft_n_accepted",     stats.n_draft_accepted},
+                {"draft_verif_steps",    stats.n_draft_verif_steps},
+            };
 
             if (!only_metrics) {
                 res["prompt"] = ptask->tokens.detokenize(ctx_tgt, true);
@@ -3174,6 +3183,22 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+
+                    // Include active in-flight slot generation & speculative stats non-destructively
+                    for (const server_slot & slot : slots) {
+                        if (slot.is_processing()) {
+                            if (slot.stats.n_gen > 0) {
+                                const uint64_t t_us    = slot.stats.t_gen_us();
+                                const uint64_t n       = slot.stats.n_gen;
+                                const uint64_t n_steps = slot.stats.n_gen_steps();
+                                res->metrics.predict       .add(n, n_steps, t_us);
+                                res->metrics.predict_bucket.add(n, n_steps, t_us);
+                            }
+                            res->metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
+                            res->metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
+                            res->metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
+                        }
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();

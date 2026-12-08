@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "ggml.h"
 #include "htp/htp-tensor.h"
@@ -11,8 +12,8 @@ static inline bool htp_is_tiled_weight_type(enum ggml_type type) {
     return type == GGML_TYPE_Q1_0  || type == GGML_TYPE_Q2_0   ||
            type == GGML_TYPE_Q4_0  || type == GGML_TYPE_Q4_1   ||
            type == GGML_TYPE_Q5_0  || type == GGML_TYPE_Q5_1   ||
-           type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL ||
-           type == GGML_TYPE_NVFP4 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
+           type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_NVFP4 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
            type == GGML_TYPE_Q8_0  || type == GGML_TYPE_Q6_K   ||
            type == GGML_TYPE_Q2_K  || type == GGML_TYPE_Q3_K   ||
            type == GGML_TYPE_Q4_K  || type == GGML_TYPE_Q5_K   ||
@@ -44,6 +45,12 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
     if (t->ne[0] % 32 != 0) {
         return false;
     }
+    if (t->type == GGML_TYPE_IQ3_S && t->ne[0] % 256 != 0) {
+        return false;
+    }
+    if (t->type == GGML_TYPE_IQ4_XS && (t->ne[0] % 256 != 0 || t->ne[1] <= 1 || strstr(t->name, "token_embd") != NULL)) {
+        return false;
+    }
     return true;
 }
 
@@ -67,6 +74,12 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
     }
     if (type == GGML_TYPE_Q3_K) {
         return (size_t) (ne0 / 32) * (HTP_TENSOR_TILE_SIZE_Q3_K / 32);
+    }
+    if (type == GGML_TYPE_IQ4_XS) {
+        return (size_t) (ne0 / 32) * (HTP_TENSOR_TILE_SIZE_IQ4_NL / 32);
+    }
+    if (type == GGML_TYPE_IQ3_S) {
+        return (size_t) (ne0 / 32) * (HTP_TENSOR_TILE_SIZE_IQ3_S / 32);
     }
     return ggml_row_size(type, ne0);
 }

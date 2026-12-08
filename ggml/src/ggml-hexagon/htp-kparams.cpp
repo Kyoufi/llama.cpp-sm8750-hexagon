@@ -806,7 +806,7 @@ static bool htp_matmul_is_hmx_eligible(
     const int ne01  = src0->ne[1];
     const int ne11  = src1->ne[1];
     const int ne12  = src1->ne[2];
-    const int wtype = src0->type;
+    const int wtype = ggml_hexagon_tensor_will_tile(src0) ? htp_mm_tiled_weight_type(src0->type) : src0->type;
 
     if (ne01 % HTP_TENSOR_TILE_N_ROWS != 0 && is_matmul_id) {
         return false;
@@ -1218,7 +1218,7 @@ static bool htp_kparams_solve_matmul_impl(
     const int ne13 = src1->ne[3];
 
     const bool is_tiled    = ggml_hexagon_tensor_will_tile(src0);
-    const int  wtype       = (is_tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    const int  wtype       = is_tiled ? htp_mm_tiled_weight_type(src0->type) : src0->type;
     const int  ne00_padded = is_tiled ? hex_round_up(ne00, htp_tensor_get_tile_k(wtype)) : ne00;
     const int  ne11_padded = hex_round_up(ne11, 32);
     const int  ne01_tiled  = hex_round_up(ne01, 32);
@@ -1290,11 +1290,13 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_MXFP4:
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
             case GGML_TYPE_NVFP4:
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
@@ -1345,11 +1347,13 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -1458,7 +1462,7 @@ static bool htp_kparams_solve_mmnx(
     const int ne13 = act->ne[3];
 
     const bool is_tiled    = ggml_hexagon_tensor_will_tile(src0);
-    const int  wtype       = (is_tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    const int  wtype       = is_tiled ? htp_mm_tiled_weight_type(src0->type) : src0->type;
     const int  ne00_padded = is_tiled ? hex_round_up(ne00, htp_tensor_get_tile_k(wtype)) : ne00;
     const int  ne11_padded = hex_round_up(ne11, 32);
     const int  ne01_tiled  = hex_round_up(ne01, 32);
@@ -1572,7 +1576,7 @@ static bool htp_kparams_solve_mmnx_glu(
     const int ne13 = act->ne[3];
 
     const bool is_tiled    = ggml_hexagon_tensor_will_tile(w_gate);
-    const int  wtype       = (is_tiled && (w_gate->type == GGML_TYPE_F32 || w_gate->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : w_gate->type;
+    const int  wtype       = is_tiled ? htp_mm_tiled_weight_type(w_gate->type) : w_gate->type;
     const int  tile_k      = htp_tensor_get_tile_k(wtype);
     const int  ne00_padded = is_tiled ? hex_round_up(ne00, tile_k) : ne00;
     const int  ne11_padded = hex_round_up(ne11, 32);

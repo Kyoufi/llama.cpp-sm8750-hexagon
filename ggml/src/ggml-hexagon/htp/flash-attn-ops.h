@@ -249,10 +249,10 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t o_f32_size   = hex_align_up(g_br * DV * sizeof(float), 128);
     const size_t do_tile_size = n_row_tiles_64 * n_v_tiles * 2 * HMX_W8A8_ACT_TILE_SIZE;
 
-    const size_t k_raw_row_padded = (is_qk8 || p->is_q8_kv)
+    const size_t k_raw_row_padded = (is_qk8 || (p->is_q8_kv && (DK & 127u) == 0u))
         ? hex_round_up((DK / 32) * 34, 128)
         : hex_round_up(DK * sizeof(__fp16), 128);
-    const size_t v_raw_row_padded = (is_qk8 || p->is_q8_kv)
+    const size_t v_raw_row_padded = (is_qk8 || (p->is_q8_kv && (DV & 127u) == 0u))
         ? hex_round_up((DV / 32) * 34, 128)
         : hex_round_up(DV * sizeof(__fp16), 128);
 

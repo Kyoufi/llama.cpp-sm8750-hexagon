@@ -785,6 +785,15 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
     // compute the total size of the data section, taking into account the alignment
     {
+        const uint64_t * htp_tiled_nbytes = nullptr;
+        {
+            const int64_t kt = gguf_find_key(ctx, "hexagon.tiled_nbytes");
+            if (kt >= 0 && gguf_get_kv_type(ctx, kt) == GGUF_TYPE_ARRAY &&
+                gguf_get_arr_type(ctx, kt) == GGUF_TYPE_UINT64 &&
+                gguf_get_arr_n(ctx, kt) == ctx->info.size()) {
+                htp_tiled_nbytes = (const uint64_t *) gguf_get_arr_data(ctx, kt);
+            }
+        }
         ctx->size = 0;
         for (size_t i = 0; i < ctx->info.size(); ++i) {
             const gguf_tensor_info & ti = ctx->info[i];
@@ -795,7 +804,9 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 gguf_free(ctx);
                 return nullptr;
             }
-            const size_t nbytes = ggml_nbytes(&ti.t);
+            const size_t nbytes = (htp_tiled_nbytes && htp_tiled_nbytes[i] > 0)
+                                ? (size_t) htp_tiled_nbytes[i]
+                                : ggml_nbytes(&ti.t);
             // GGML_PAD adds (alignment - 1) to nbytes. when nbytes is near
             // SIZE_MAX this wraps to 0 and makes the check below dead.
             if (nbytes > SIZE_MAX - (ctx->alignment - 1)) {

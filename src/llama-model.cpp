@@ -1960,10 +1960,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
-    // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
-
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
@@ -1972,6 +1968,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // assign the input layer:
+    // On Hexagon HTP devices, offloading token_embd to HTP eliminates the CPU GET_ROWS graph split (splits=1,
+    // 100% NPU execution, zero CPU threadpool wakeups, and zero duplicate RAM when embeddings are tied).
+    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    if (pimpl->dev_output.dev && strncmp(ggml_backend_dev_name(pimpl->dev_output.dev), "HTP", 3) == 0) {
+        const auto tn_chk = LLM_TN(arch);
+        const ggml_tensor * te_meta  = ml.get_tensor_meta(tn_chk(LLM_TENSOR_TOKEN_EMBD, "weight").str().c_str());
+        const ggml_tensor * ple_meta = ml.get_tensor_meta(tn_chk(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str().c_str());
+        auto htp_get_rows_ok = [](const ggml_tensor * m) -> bool {
+            if (!m) return false;
+            switch (m->type) {
+                case GGML_TYPE_F32:  case GGML_TYPE_F16:  case GGML_TYPE_BF16:
+                case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        if (htp_get_rows_ok(te_meta) && ple_meta == nullptr) {
+            pimpl->dev_input = pimpl->dev_output;
+        }
+    }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 

@@ -2038,6 +2038,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
             if (err != AEE_EEXPIRED && err != AEE_EWOULDBLOCK) {
                 break;
             }
+#if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
         }
 
         if (err != 0) {

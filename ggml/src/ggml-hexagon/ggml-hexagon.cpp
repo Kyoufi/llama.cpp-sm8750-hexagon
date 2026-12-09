@@ -83,6 +83,8 @@ struct ggml_hexagon_device_config {
 };
 
 static ggml_hexagon_device_config opt_device_configs[GGML_HEXAGON_MAX_SESSIONS];
+static std::mutex g_active_sessions_mtx;
+static std::vector<ggml_hexagon_session *> g_active_sessions;
 
 int    opt_arch       = 0; // autodetect
 size_t opt_ndev       = 1;
@@ -2670,6 +2672,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
     }
     this->valid_iface = true;
+    {
+        std::lock_guard<std::mutex> lk(g_active_sessions_mtx);
+        g_active_sessions.push_back(this);
+    }
     GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
 
     if (opt_profile) {
@@ -2684,6 +2690,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 }
 
 void ggml_hexagon_session::release() noexcept(true) {
+    {
+        std::lock_guard<std::mutex> lk(g_active_sessions_mtx);
+        g_active_sessions.erase(std::remove(g_active_sessions.begin(), g_active_sessions.end(), this), g_active_sessions.end());
+    }
     GGML_LOG_INFO("ggml-hex: releasing session: %s\n", this->name.c_str());
 
     this->mdev.sessions.clear();
@@ -3706,6 +3716,29 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
     return &dev_ctx->buffer_type;
 }
 
+static int ggml_hexagon_set_power_mode(const char * mode_str) {
+    if (!mode_str) return -1;
+    int m = htp_power_mode_from_str(mode_str);
+    if (m < 0) {
+        GGML_LOG_WARN("ggml-hex: unknown live power mode '%s'\n", mode_str);
+        return -1;
+    }
+    opt_power_mode = m;
+    int last_err = 0;
+    std::lock_guard<std::mutex> lk(g_active_sessions_mtx);
+    for (ggml_hexagon_session * sess : g_active_sessions) {
+        if (!sess || !sess->valid_iface) continue;
+        int err = htp_iface_set_power_mode(sess->handle, (uint32_t) m);
+        if (err != 0) {
+            GGML_LOG_ERROR("ggml-hex: %s live power mode '%s' failed: 0x%08x\n", sess->c_name(), htp_power_mode_to_str(m), (unsigned) err);
+            last_err = err;
+        } else {
+            GGML_LOG_INFO("ggml-hex: %s live power mode -> %s\n", sess->c_name(), htp_power_mode_to_str(m));
+        }
+    }
+    return last_err;
+}
+
 static size_t ggml_hexagon_moe_evict(void) {
     std::lock_guard<std::mutex> lk(g_moe_mtx);
     size_t freed_bytes = 0;
@@ -3851,6 +3884,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_hexagon_set_moe_separate") == 0) {
         return (void *) ggml_hexagon_set_moe_separate;
+    }
+    if (strcmp(name, "ggml_hexagon_set_power_mode") == 0) {
+        return (void *) ggml_hexagon_set_power_mode;
     }
     if (strcmp(name, "ggml_hexagon_moe_evict") == 0) {
         return (void *) ggml_hexagon_moe_evict;

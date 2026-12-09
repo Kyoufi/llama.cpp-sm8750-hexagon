@@ -6091,13 +6091,41 @@ void server_routes::init_routes() {
         return res;
     };
 
-    this->post_props = [this](const server_http_req &) {
+    this->post_props = [this](const server_http_req & req) {
         auto res = create_response();
         if (!params.endpoint_props) {
             res->error(format_error_response("This server does not support changing global properties. Start it with `--props`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
-        // update any props here
+        if (!req.body.empty()) {
+            try {
+                const json body = json::parse(req.body);
+                if (body.contains("hexagon_power_mode") && body.at("hexagon_power_mode").is_string()) {
+                    const std::string mode = body.at("hexagon_power_mode").get<std::string>();
+                    ggml_backend_reg_t hex_reg = ggml_backend_reg_by_name("HTP");
+                    if (!hex_reg) {
+                        res->error(format_error_response("HTP backend not loaded", ERROR_TYPE_NOT_SUPPORTED));
+                        return res;
+                    }
+                    using set_pwr_fn = int (*)(const char *);
+                    auto fn = (set_pwr_fn) ggml_backend_reg_get_proc_address(hex_reg, "ggml_hexagon_set_power_mode");
+                    if (!fn) {
+                        res->error(format_error_response("HTP backend does not support live power mode switching", ERROR_TYPE_NOT_SUPPORTED));
+                        return res;
+                    }
+                    const int err = fn(mode.c_str());
+                    if (err != 0) {
+                        res->error(format_error_response("Failed to apply power mode '" + mode + "'", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    res->ok({{ "success", true }, { "hexagon_power_mode", mode }});
+                    return res;
+                }
+            } catch (const std::exception & e) {
+                res->error(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
 
         res->ok({{ "success", true }});
         return res;

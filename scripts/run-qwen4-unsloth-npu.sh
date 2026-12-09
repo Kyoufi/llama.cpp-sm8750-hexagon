@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
-BIN="${BIN:-$HOME/llama.cpp/build-hex/bin}"
-MODEL="${MODEL:-$HOME/models/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf}"
-MMPROJ="${MMPROJ:-$HOME/models/Qwen4-35B-A3B-mmproj-F16.gguf}"
+BIN=/data/data/com.termux/files/home/llama.cpp/build-hex/bin
+MODEL="${MODEL:-/data/data/com.termux/files/home/models/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf}"
+MMPROJ="${MMPROJ:-/data/data/com.termux/files/home/models/Qwen4-35B-A3B-mmproj-F16.gguf}"
 MMPROJ_ON_DEMAND="${MMPROJ_ON_DEMAND:-0}"
 MOE_IDLE_SEC="${MOE_IDLE_SEC:--1}"
 CTX="${CTX:-65536}"
@@ -10,12 +10,14 @@ PORT="${PORT:-5001}"
 SPEC_MAX="${SPEC_MAX:-1}"
 SPEC_SAMPLING="${SPEC_SAMPLING:-probabilistic}"
 CACHE_RAM="${CACHE_RAM:-512}"
+CPU_MASK="${CPU_MASK:-0-5}"   # Pin host thread to cool 3.53 GHz Cluster 0 (avoids 4.47 GHz Prime 100C hotspot)
+CPU_POLL="${CPU_POLL:-0}"     # Prevent 6-core CPU threadpool busy-spin between tokens
 
 export LD_LIBRARY_PATH="$BIN:/vendor/lib64:/system/lib64:$PREFIX/lib"
 export ADSP_LIBRARY_PATH="$BIN;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/vendor/lib64/rfsa/adsp;/dsp"
 export LLAMA_ATTN_ROT_DISABLE=1
-export GGML_HEXAGON_MBUF=1g
-export GGML_HEXAGON_OPPOLL=15
+export GGML_HEXAGON_MBUF="${GGML_HEXAGON_MBUF:-1g}"
+export GGML_HEXAGON_OPPOLL="${GGML_HEXAGON_OPPOLL:-15}"
 export GGML_HEXAGON_MM_SELECT=3
 export GGML_HEXAGON_MM_FWHT=0
 export GGML_HEXAGON_W8A8_ONLY="q4_K,q8_0,q6_K"
@@ -35,7 +37,8 @@ if [ "$SPEC_MAX" -gt 0 ]; then
   EXTRA_ARGS+=(--spec-type draft-mtp --spec-draft-n-max "$SPEC_MAX" --spec-draft-sampling "$SPEC_SAMPLING")
 fi
 
-exec "$BIN/llama-server" \
+exec taskset -c "$CPU_MASK" "$BIN/llama-server" \
+  --poll "$CPU_POLL" \
   -m "$MODEL" \
   -dev HTP0 -ngl 99 -fa on \
   -lm mmap -lzm on \
@@ -43,4 +46,4 @@ exec "$BIN/llama-server" \
   -ctk q8_0 -ctv q8_0 \
   -b 3584 -ub 1792 -t 6 -c "$CTX" \
   --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM" \
-  "${EXTRA_ARGS[@]}"
+  "${EXTRA_ARGS[@]}" "$@"

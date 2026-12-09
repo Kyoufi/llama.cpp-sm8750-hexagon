@@ -10,8 +10,8 @@ PORT="${PORT:-5001}"
 SPEC_MAX="${SPEC_MAX:-1}"
 SPEC_SAMPLING="${SPEC_SAMPLING:-probabilistic}"
 CACHE_RAM="${CACHE_RAM:-512}"
-CPU_MASK="${CPU_MASK:-0-5}"   # Pin host thread to cool 3.53 GHz Cluster 0 (avoids 4.47 GHz Prime 100C hotspot)
-CPU_POLL="${CPU_POLL:-0}"     # Prevent 6-core CPU threadpool busy-spin between tokens
+CPU_MASK="${CPU_MASK:-}"       # Optional: e.g. CPU_MASK=0-5 to stay off 4.47 GHz Prime cores
+CPU_POLL="${CPU_POLL:-}"       # Optional: e.g. CPU_POLL=0 to eliminate CPU worker spinning
 
 export LD_LIBRARY_PATH="$BIN:/vendor/lib64:/system/lib64:$PREFIX/lib"
 export ADSP_LIBRARY_PATH="$BIN;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/vendor/lib64/rfsa/adsp;/dsp"
@@ -36,14 +36,25 @@ fi
 if [ "$SPEC_MAX" -gt 0 ]; then
   EXTRA_ARGS+=(--spec-type draft-mtp --spec-draft-n-max "$SPEC_MAX" --spec-draft-sampling "$SPEC_SAMPLING")
 fi
+if [ -n "$CPU_POLL" ]; then
+  EXTRA_ARGS+=(--poll "$CPU_POLL")
+fi
 
-exec taskset -c "$CPU_MASK" "$BIN/llama-server" \
-  --poll "$CPU_POLL" \
-  -m "$MODEL" \
-  -dev HTP0 -ngl 99 -fa on \
-  -lm mmap -lzm on \
-  -ot 'per_layer_token_embd\.weight=CPU' \
-  -ctk q8_0 -ctv q8_0 \
-  -b 3584 -ub 1792 -t 6 -c "$CTX" \
-  --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM" \
-  "${EXTRA_ARGS[@]}" "$@"
+CMD=(
+  "$BIN/llama-server"
+  -m "$MODEL"
+  -dev HTP0 -ngl 99 -fa on
+  -lm mmap -lzm on
+  -ot 'per_layer_token_embd\.weight=CPU'
+  -ctk q8_0 -ctv q8_0
+  -b 3584 -ub 1792 -t 6 -c "$CTX"
+  --host 0.0.0.0 --port "$PORT" --jinja -np 1 --cache-ram "$CACHE_RAM"
+  "${EXTRA_ARGS[@]}"
+  "$@"
+)
+
+if [ -n "$CPU_MASK" ]; then
+  exec taskset -c "$CPU_MASK" "${CMD[@]}"
+else
+  exec "${CMD[@]}"
+fi
